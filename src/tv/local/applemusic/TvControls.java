@@ -38,6 +38,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
@@ -146,6 +147,25 @@ public final class TvControls {
         private final int[] location = new int[2];
         private final List<Target> targets = new ArrayList<>();
         private final List<Target> scrollers = new ArrayList<>();
+        private final List<Target> gridTiles = new ArrayList<>();
+        private final ArrayDeque<Integer> gridKeys = new ArrayDeque<>();
+        private View gridRoot;
+        private GridMotion gridMotion;
+
+        private static final class GridMotion {
+            final Target origin;
+            final Target container;
+            final int direction;
+            Target destination;
+            int attempts;
+            int lastTop = Integer.MIN_VALUE;
+            GridMotion(Target origin, Target container, int direction, Target destination) {
+                this.origin = origin;
+                this.container = container;
+                this.direction = direction;
+                this.destination = destination;
+            }
+        }
         private final Runnable refreshAfterAction;
         private final Runnable longVerticalPress;
         private final EnumMap<Zone, Target> remembered = new EnumMap<>(Zone.class);
@@ -174,6 +194,7 @@ public final class TvControls {
             };
             decor.getViewTreeObserver().addOnPreDrawListener(() -> {
                 updateSearch();
+                if (gridMotion != null) trackGridFocus();
                 return true;
             });
         }
@@ -251,6 +272,7 @@ public final class TvControls {
             }
             boolean ime = imeVisible();
             if (ime && !imeWasVisible) {
+                cancelGridMotion();
                 if (edit != null) restoreSearchFocus = true;
                 cancelVertical();
                 active = false;
@@ -373,16 +395,20 @@ public final class TvControls {
         }
 
         private Object findLibrary() {
+            return findVisibleFragment("com.apple.android.music.library3.LibraryComposeContentFragment");
+        }
+
+        private Object findVisibleFragment(String name) {
             try {
                 Object manager = activity.getClass().getMethod("M").invoke(activity);
-                return findLibrary(manager, 0);
+                return findVisibleFragment(manager, name, 0);
             } catch (ReflectiveOperationException | RuntimeException ex) {
-                android.util.Log.d("AppleMusicTvFocus", "Library not available", ex);
+                android.util.Log.d("AppleMusicTvFocus", "Fragment not available", ex);
                 return null;
             }
         }
 
-        private Object findLibrary(Object manager, int depth) throws ReflectiveOperationException {
+        private Object findVisibleFragment(Object manager, String name, int depth) throws ReflectiveOperationException {
             if (manager == null || depth > 10) return null;
             Field field = null;
             for (Class<?> c = manager.getClass(); c != null && field == null; c = c.getSuperclass()) {
@@ -401,12 +427,23 @@ public final class TvControls {
                 Object view = cls.getMethod("getView").invoke(fragment);
                 if (!(view instanceof View) || !((View) view).isShown()
                         || Boolean.TRUE.equals(cls.getMethod("isHidden").invoke(fragment))) continue;
-                if (cls.getName().equals("com.apple.android.music.library3.LibraryComposeContentFragment"))
-                    return fragment;
-                Object child = findLibrary(cls.getMethod("getChildFragmentManager").invoke(fragment), depth + 1);
+                if (cls.getName().equals(name)) return fragment;
+                Object child = findVisibleFragment(cls.getMethod("getChildFragmentManager").invoke(fragment), name, depth + 1);
                 if (child != null) return child;
             }
             return null;
+        }
+
+        private View findGridRoot() {
+            Object fragment = findVisibleFragment("com.apple.android.music.search.fragments.activityfragment.SearchLandingFragment");
+            if (fragment == null) fragment = findLibrary();
+            if (fragment == null) return null;
+            try {
+                Object view = fragment.getClass().getMethod("getView").invoke(fragment);
+                return view instanceof View && ((View) view).isShown() ? (View) view : null;
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                return null;
+            }
         }
 
         private void reloadLibrary(Object fragment) {
@@ -456,6 +493,7 @@ public final class TvControls {
                 return false;
             }
             if (key == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_DOWN) {
+                cancelGridMotion();
                 cancelVertical();
                 if (active) scheduleRefresh();
                 return false;
@@ -500,6 +538,7 @@ public final class TvControls {
                 return true;
             }
             cancelVertical();
+            cancelGridMotion();
             if (confirm) {
                 if (event.getRepeatCount() == 0) skipConfirm = !hadFocus;
                 if (event.isLongPress() && current.has(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
@@ -525,6 +564,10 @@ public final class TvControls {
         }
 
         private void shortVertical(int key) {
+            if (gridMotion != null) {
+                if (gridKeys.size() < 4) gridKeys.addLast(key);
+                return;
+            }
             if (!refresh(true)) return;
             if (zone == Zone.TOP && key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 switchZone(expandedHeader != null ? Zone.SEARCH_HEADER : Zone.CONTENT);
@@ -539,16 +582,190 @@ public final class TvControls {
         }
 
         private void moveWithinZone(int key) {
+            boolean vertical = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN;
+            if (vertical && zone == Zone.CONTENT && startGridStep(key)) return;
             Target next = inDirection(current.bounds, key);
             if (next != null) {
                 current = next;
                 draw();
+                // Entering the first row also aligns it, for example from a library category.
+                if (vertical && zone == Zone.CONTENT && isGridTile(next)) {
+                    Target container = gridContainer(next);
+                    if (container != null) beginAlignment(next, container, key);
+                }
             } else if (zone == Zone.CONTENT) {
                 scroll(key);
             }
         }
 
+        private boolean isGridTile(Target item) {
+            return item != null && gridRoot != null && inside(item.view, gridRoot)
+                    && item.zone == Zone.CONTENT && GridGeometry.isTile(screen, item.rawBounds);
+        }
+
+        private Target gridContainer(Target tile) {
+            Target best = null;
+            for (Target item : scrollers) {
+                if (item.provider == null) {
+                    if (!inside(tile.view, item.view) || !item.canScrollVertically()) continue;
+                } else {
+                    if (tile.view != item.view || !Rect.intersects(item.rawBounds, tile.rawBounds)
+                            || !ComposeNodes.hasVerticalScroll(item.view, item.id)) continue;
+                }
+                if (best == null || item.area() < best.area()) best = item;
+            }
+            return best;
+        }
+
+        private Target nextTileRow(Target origin, int direction, Target container) {
+            final boolean forward = direction == KeyEvent.KEYCODE_DPAD_DOWN;
+            final int tolerance = Math.max(dp(10), Math.round(screen.height() * .018f));
+            List<Target> candidates = new ArrayList<>();
+            List<Rect> geometry = new ArrayList<>();
+            for (Target item : gridTiles) {
+                if (item.sameControl(origin)) continue;
+                if (container.provider == null && !inside(item.view, container.view)) continue;
+                if (container.provider != null && (item.view != container.view
+                        || !Rect.intersects(item.rawBounds, container.rawBounds))) continue;
+                candidates.add(item);
+                geometry.add(item.rawBounds);
+            }
+            int selected = GridGeometry.nextRow(origin.rawBounds, geometry, forward, tolerance);
+            return selected < 0 ? null : candidates.get(selected);
+        }
+
+        private boolean startGridStep(int direction) {
+            if (!isGridTile(current)) return false;
+            Target container = gridContainer(current);
+            if (container == null) return false;
+            Target next = nextTileRow(current, direction, container);
+            if (next != null) {
+                beginAlignment(next, container, direction);
+                return true;
+            }
+            // The next lazy grid row might not yet be composed/attached. Reveal it in
+            // small steps without jumping a viewport or skipping an entire row.
+            GridMotion motion = new GridMotion(current, container, direction, null);
+            gridMotion = motion;
+            seekGridRow(motion);
+            return true;
+        }
+
+        private Target liveTile(Target previous) {
+            for (Target item : gridTiles) if (item.sameControl(previous)) return item;
+            return null;
+        }
+
+        private Target liveContainer(Target previous) {
+            for (Target item : scrollers) if (item.sameControl(previous)) return item;
+            return null;
+        }
+
+        private void seekGridRow(GridMotion motion) {
+            if (motion != gridMotion || zone != Zone.CONTENT || !active) return;
+            Target anchor = liveTile(motion.origin);
+            Target container = liveContainer(motion.container);
+            if (anchor == null || container == null) { finishGridMotion(motion); return; }
+            current = anchor;
+            Target next = nextTileRow(anchor, motion.direction, container);
+            if (next != null) {
+                motion.destination = next;
+                motion.attempts = 0;
+                motion.lastTop = Integer.MIN_VALUE;
+                alignGridTile(motion);
+                return;
+            }
+            int sign = motion.direction == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+            if (motion.attempts >= 4 || (motion.attempts > 0 && anchor.rawBounds.top == motion.lastTop)) {
+                atGridBoundary(motion);
+                return;
+            }
+            motion.lastTop = anchor.rawBounds.top;
+            motion.attempts++;
+            int step = sign * Math.max(dp(24), Math.min(anchor.rawBounds.height() / 2, contentBounds.height() / 3));
+            if (!container.scrollPixels(step)) { atGridBoundary(motion); return; }
+            afterGridScroll(motion, () -> seekGridRow(motion));
+        }
+
+        private void atGridBoundary(GridMotion motion) {
+            // Moving up from the first grid row may still reach the category list
+            // within the main content, without leaving it for the taskbar.
+            if (motion.direction == KeyEvent.KEYCODE_DPAD_UP && current != null) {
+                Target next = inDirection(current.bounds, motion.direction);
+                if (next != null && !isGridTile(next)) current = next;
+            }
+            finishGridMotion(motion);
+        }
+
+        private void beginAlignment(Target tile, Target container, int direction) {
+            GridMotion motion = new GridMotion(tile, container, direction, tile);
+            gridMotion = motion;
+            alignGridTile(motion);
+        }
+
+        private void alignGridTile(GridMotion motion) {
+            if (motion != gridMotion || zone != Zone.CONTENT || !active) return;
+            Target tile = liveTile(motion.destination);
+            Target container = liveContainer(motion.container);
+            if (tile == null || container == null) { finishGridMotion(motion); return; }
+            current = tile;
+            draw();
+            // Positive scroll moves content upwards. The anchor is the tile's
+            // actual upper edge, not its center and not the focus ring's clipped edge.
+            int delta = GridGeometry.alignmentDelta(screen, tile.rawBounds);
+            if (Math.abs(delta) <= 2 || motion.attempts >= 4
+                    || (motion.attempts > 0 && tile.rawBounds.top == motion.lastTop)) {
+                finishGridMotion(motion);
+                return;
+            }
+            motion.lastTop = tile.rawBounds.top;
+            motion.attempts++;
+            if (!container.scrollPixels(delta)) { finishGridMotion(motion); return; }
+            afterGridScroll(motion, () -> alignGridTile(motion));
+        }
+
+        private void afterGridScroll(GridMotion motion, Runnable continuation) {
+            // Compose launches an asynchronous scroll; native RecyclerView scrolls
+            // immediately. Wait for the layout and measure the result, then correct
+            // any remaining pixel error instead of assuming a fixed row height.
+            decor.postDelayed(() -> {
+                if (gridMotion != motion) return;
+                if (!active || zone != Zone.CONTENT || !decor.hasWindowFocus()) { cancelGridMotion(); return; }
+                if (!refresh(true) || gridRoot == null) { cancelGridMotion(); return; }
+                continuation.run();
+            }, motion.container.provider == null ? 80L : 350L);
+        }
+
+        private void trackGridFocus() {
+            if (current == null || current.zone != Zone.CONTENT) return;
+            Rect bounds;
+            try { bounds = current.liveBounds(); }
+            catch (RuntimeException ex) { bounds = null; }
+            if (bounds == null || !bounds.intersect(contentBounds)) {
+                if (ring.getCallback() != null) decor.getOverlay().remove(ring);
+                return;
+            }
+            if (!current.bounds.equals(bounds) || ring.getCallback() == null) {
+                current.bounds.set(bounds);
+                draw();
+            }
+        }
+
+        private void finishGridMotion(GridMotion motion) {
+            if (gridMotion != motion) return;
+            gridMotion = null;
+            draw();
+            Integer next = gridKeys.pollFirst();
+            if (next != null) decor.post(() -> { if (active && zone == Zone.CONTENT) shortVertical(next); });
+        }
+
+        private void cancelGridMotion() {
+            gridMotion = null;
+            gridKeys.clear();
+        }
+
         private void switchZone(Zone destination) {
+            cancelGridMotion();
             if (!refresh(true) || destination == zone) return;
             Target previous = remembered.get(destination);
             Target selected = firstInZone(destination, previous, current);
@@ -562,6 +779,10 @@ public final class TvControls {
             zone = destination;
             current = selected;
             draw();
+            if (zone == Zone.CONTENT && isGridTile(current)) {
+                Target container = gridContainer(current);
+                if (container != null) beginAlignment(current, container, KeyEvent.KEYCODE_DPAD_DOWN);
+            }
         }
 
         private boolean refresh(boolean allowDefault) {
@@ -569,6 +790,8 @@ public final class TvControls {
             screen.set(location[0], location[1], location[0] + decor.getWidth(), location[1] + decor.getHeight());
             targets.clear();
             scrollers.clear();
+            gridTiles.clear();
+            gridRoot = expandedHeader == null ? findGridRoot() : null;
             collect(decor, true);
             classifyZones();
             Target retained = null;
@@ -580,6 +803,8 @@ public final class TvControls {
                     }
                 }
             }
+            if (retained == null && gridMotion != null && zone == Zone.CONTENT && current != null)
+                retained = liveTile(current);
             if (retained == null && allowDefault) retained = firstInZone(zone, current, null);
             if (retained == null && allowDefault && zone != Zone.CONTENT) {
                 zone = Zone.CONTENT;
@@ -635,6 +860,10 @@ public final class TvControls {
                         && item.bounds.centerY() >= bottom.top) item.zone = Zone.PLAYER;
                 else if (inside(item.view, tabHost) || inside(item.view, landingHeader)) item.zone = Zone.CONTENT;
                 else item.zone = zoneFor(screen, item.bounds, playerBaseline);
+                // Tiles beneath the floating mini-player may be partly exposed.
+                // Retain their real geometry for the grid selection even if they're
+                // not directly focusable within the bounded content area yet.
+                if (isGridTile(item)) gridTiles.add(item);
                 // Clip the input/focus region, not the app's global layout.
                 if (item.zone == Zone.CONTENT && !item.bounds.intersect(contentBounds)) iterator.remove();
                 else if (item.zone == Zone.CONTENT && item.bounds.height() < dp(12)) iterator.remove();
@@ -702,7 +931,11 @@ public final class TvControls {
                 if (!root && scrollable) scrollers.add(new Target(view, null, 0, bounds, null));
                 if (!root && (!scrollable || view == edit) && view.isEnabled() && (view.isClickable() || view == edit)
                         && bounds.height() < screen.height() * .83f) {
-                    addTarget(targets, new Target(view, null, 0, bounds, null));
+                    Target item = new Target(view, null, 0, bounds, null);
+                    view.getLocationOnScreen(location);
+                    item.rawBounds.set(location[0], location[1],
+                            location[0] + view.getWidth(), location[1] + view.getHeight());
+                    addTarget(targets, item);
                 }
             }
             if (view instanceof ViewGroup) {
@@ -785,6 +1018,10 @@ public final class TvControls {
                 return;
             }
             Rect local = new Rect(current.bounds);
+            if (zone == Zone.CONTENT && !local.intersect(contentBounds)) {
+                if (ring.getCallback() != null) decor.getOverlay().remove(ring);
+                return;
+            }
             local.offset(-screen.left, -screen.top);
             ring.setBounds(local);
             if (ring.getCallback() == null) decor.getOverlay().add(ring);
@@ -792,6 +1029,7 @@ public final class TvControls {
         }
 
         void hide() {
+            cancelGridMotion();
             cancelVertical();
             active = false;
             if (current != null) remembered.put(zone, current);
@@ -818,6 +1056,7 @@ public final class TvControls {
         final AccessibilityNodeProvider provider;
         final int id;
         final Rect bounds;
+        final Rect rawBounds;
         final List<AccessibilityNodeInfo.AccessibilityAction> actions;
         Zone zone = Zone.CONTENT;
         CharSequence label;
@@ -828,6 +1067,7 @@ public final class TvControls {
             this.provider = provider;
             this.id = id;
             this.bounds = bounds;
+            this.rawBounds = new Rect(bounds);
             this.actions = actions == null ? null : new ArrayList<>(actions);
             this.label = view.getContentDescription();
         }
@@ -851,6 +1091,31 @@ public final class TvControls {
             return view.performAccessibilityAction(action, null);
         }
 
+        Rect liveBounds() {
+            if (provider == null) return visibleBounds(view);
+            AccessibilityNodeInfo node = provider.createAccessibilityNodeInfo(id);
+            if (node == null) return null;
+            try {
+                if (!node.isVisibleToUser()) return null;
+                Rect rect = new Rect();
+                node.getBoundsInScreen(rect);
+                return rect;
+            } finally { node.recycle(); }
+        }
+
+        boolean canScrollVertically() {
+            if (provider != null) return ComposeNodes.hasVerticalScroll(view, id);
+            return view.canScrollVertically(1) || view.canScrollVertically(-1);
+        }
+
+        boolean scrollPixels(int delta) {
+            if (delta == 0) return true;
+            if (provider != null) return ComposeNodes.scrollVerticalBy(view, id, delta);
+            if (!view.canScrollVertically(delta > 0 ? 1 : -1)) return false;
+            view.scrollBy(0, delta);
+            return true;
+        }
+
         boolean scroll(int pageAction, int genericAction, int direction) {
             if (provider != null) {
                 return (has(pageAction) && activate(pageAction))
@@ -869,6 +1134,46 @@ public final class TvControls {
         }
     }
 
+    static final class GridGeometry {
+        static boolean isTile(Rect screen, Rect bounds) {
+            return bounds.width() >= screen.width() * .115f
+                    && bounds.width() <= screen.width() * .42f
+                    && bounds.height() >= bounds.width() * .27f
+                    && bounds.height() <= bounds.width() * 1.65f;
+        }
+
+        static int rowDistance(Rect origin, Rect candidate, boolean forward, int tolerance) {
+            int delta = forward ? candidate.top - origin.top : origin.top - candidate.top;
+            return delta > tolerance ? delta : -1;
+        }
+
+        static int nextRow(Rect origin, List<Rect> candidates, boolean forward, int tolerance) {
+            int nearest = Integer.MAX_VALUE;
+            for (Rect candidate : candidates) {
+                int delta = rowDistance(origin, candidate, forward, tolerance);
+                if (delta >= 0 && delta < nearest) nearest = delta;
+            }
+            if (nearest == Integer.MAX_VALUE) return -1;
+            int selected = -1;
+            int crossDistance = Integer.MAX_VALUE;
+            for (int i = 0; i < candidates.size(); i++) {
+                Rect candidate = candidates.get(i);
+                int delta = rowDistance(origin, candidate, forward, tolerance);
+                if (delta < 0 || delta > nearest + tolerance) continue;
+                int cross = Math.abs(candidate.centerX() - origin.centerX());
+                if (cross < crossDistance) {
+                    crossDistance = cross;
+                    selected = i;
+                }
+            }
+            return selected;
+        }
+
+        static int alignmentDelta(Rect screen, Rect tile) {
+            return tile.top - screen.centerY();
+        }
+    }
+
     private static final class ComposeNodes {
         private static final String HOST = "androidx.compose.ui.platform.a";
         private static Field delegate;
@@ -876,6 +1181,56 @@ public final class TvControls {
         private static Method visibleNodes;
         private static Method containsId;
         private static boolean incompatible;
+
+        private static Method mapGet, semanticLookup, scrollInvoke;
+        private static Field nodeField, configField, scrollByKey, verticalKey, actionField;
+
+        private static Object semanticValue(View view, int id, boolean scroll) throws ReflectiveOperationException {
+            if (delegate == null || visibleNodes == null) return null;
+            Object map = visibleNodes.invoke(delegate.get(view));
+            if (map == null) return null;
+            if (scrollInvoke == null) {
+                mapGet = visibleNodes.getReturnType().getMethod("b", int.class);
+                ClassLoader loader = view.getClass().getClassLoader();
+                Class<?> config = Class.forName("w1.q", false, loader);
+                Class<?> key = Class.forName("w1.K", false, loader);
+                nodeField = Class.forName("w1.A", false, loader).getField("a");
+                configField = Class.forName("w1.y", false, loader).getField("d");
+                scrollByKey = Class.forName("w1.p", false, loader).getField("d");
+                verticalKey = Class.forName("w1.D", false, loader).getField("v");
+                semanticLookup = Class.forName("w1.r", false, loader).getMethod("a", config, key);
+                actionField = Class.forName("w1.a", false, loader).getField("b");
+                scrollInvoke = Class.forName("pi.p", false, loader).getMethod("invoke", Object.class, Object.class);
+            }
+            Object entry = mapGet.invoke(map, id);
+            if (entry == null) return null;
+            Object config = configField.get(nodeField.get(entry));
+            return semanticLookup.invoke(null, config, (scroll ? scrollByKey : verticalKey).get(null));
+        }
+
+        static boolean hasVerticalScroll(View view, int id) {
+            try {
+                return semanticValue(view, id, false) != null && semanticValue(view, id, true) != null;
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                return false;
+            }
+        }
+
+        static boolean scrollVerticalBy(View view, int id, int pixels) {
+            try {
+                if (semanticValue(view, id, false) == null) return false;
+                Object action = semanticValue(view, id, true);
+                if (action == null) return false;
+                Object callback = actionField.get(action);
+                if (callback == null) return false;
+                // Same callback the app's accessibility provider calls, but with
+                // the measured pixel distance instead of its viewport-sized default.
+                return Boolean.TRUE.equals(scrollInvoke.invoke(callback, 0f, (float) pixels));
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                android.util.Log.d("AppleMusicTvFocus", "Precise Compose scroll unavailable", ex);
+                return false;
+            }
+        }
 
         static boolean isHost(View view) { return HOST.equals(view.getClass().getName()); }
 
