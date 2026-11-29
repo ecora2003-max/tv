@@ -21,13 +21,26 @@ public class GridNavigationTest {
         expect(2, TvControls.GridGeometry.nextRow(origin, candidates, true, 20));
         expect(4, TvControls.GridGeometry.nextRow(origin, candidates, false, 20));
         expect(-1, TvControls.GridGeometry.nextRow(origin, Collections.singletonList(sameRow), true, 20));
-        expect(280, TvControls.GridGeometry.alignmentDelta(screen, nextSame));
-        expect(-278, TvControls.GridGeometry.alignmentDelta(screen, prevSame));
-        expect(0, TvControls.GridGeometry.alignmentDelta(screen, origin));
+        // Asymmetric bars shift the actual center away from the screen midpoint.
+        Rect viewport = new Rect(0, 150, 1920, 920); // center y=535
+        expect(412, TvControls.GridGeometry.alignmentDelta(viewport, nextSame));
+        expect(-146, TvControls.GridGeometry.alignmentDelta(viewport, prevSame));
+        expect(0, TvControls.GridGeometry.alignmentDelta(viewport, new Rect(520, 330, 930, 740)));
+        // Square album art plus two caption rows: use only the square, not card center.
+        Rect albumCard = new Rect(520, 330, 930, 815);
+        Rect albumArt = TvControls.GridGeometry.artworkFallback(albumCard, true);
+        expect(740, albumArt.bottom);
+        expect(0, TvControls.GridGeometry.alignmentDelta(viewport, albumArt));
+        if (!TvControls.GridGeometry.artworkChild(albumCard, albumArt)) throw new AssertionError("real artwork child rejected");
+        if (TvControls.GridGeometry.artworkChild(albumCard, new Rect(520, 745, 930, 815))) throw new AssertionError("caption accepted as artwork");
+        Rect genreArt = TvControls.GridGeometry.artworkFallback(origin, false);
+        expect(origin.bottom, genreArt.bottom);
+        expect(132, TvControls.GridGeometry.alignmentDelta(viewport, genreArt));
         if (!TvControls.GridGeometry.isTile(screen, origin)) throw new AssertionError("genre tile rejected");
         if (TvControls.GridGeometry.isTile(screen, new Rect(56, 120, 1860, 190))) throw new AssertionError("category row accepted");
         if (!TvControls.GridGeometry.isTile(screen, new Rect(56, 540, 466, 950))) throw new AssertionError("album tile rejected");
-        expect(280, TvControls.GridGeometry.alignmentDelta(new Rect(0, 50, 1920, 1130), new Rect(520, 870, 930, 1125)));
-        System.out.println("Grid row choice, column retention, and midline alignment checks passed");
+        // Direct test of image vs. tile position when the viewport origin is offset.
+        expect(407, TvControls.GridGeometry.alignmentDelta(new Rect(0, 50, 1920, 1130), new Rect(520, 870, 930, 1125)));
+        System.out.println("Grid row choice, artwork center, and asymmetric viewport alignment checks passed");
     }
 }
