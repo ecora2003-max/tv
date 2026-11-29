@@ -1,6 +1,9 @@
 package tv.local.applemusic;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.ImageView;
 import android.app.Application;
 import android.content.Context;
 import android.view.Gravity;
@@ -135,6 +138,7 @@ public final class TvControls {
         private final Activity activity;
         private final ViewGroup decor;
         private final Rect contentBounds = new Rect();
+        private final Rect artworkViewport = new Rect();
         private View topNav, player, tabHost, appBar, expandedHeader, landingHeader;
         private EditText edit;
         private View marginHeader;
@@ -150,7 +154,9 @@ public final class TvControls {
         private final List<Target> gridTiles = new ArrayList<>();
         private final ArrayDeque<Integer> gridKeys = new ArrayDeque<>();
         private View gridRoot;
+        private boolean libraryGrid;
         private GridMotion gridMotion;
+        private ValueAnimator nativeGridAnimator;
 
         private static final class GridMotion {
             final Target origin;
@@ -436,6 +442,7 @@ public final class TvControls {
 
         private View findGridRoot() {
             Object fragment = findVisibleFragment("com.apple.android.music.search.fragments.activityfragment.SearchLandingFragment");
+            libraryGrid = fragment == null;
             if (fragment == null) fragment = findLibrary();
             if (fragment == null) return null;
             try {
@@ -672,7 +679,7 @@ public final class TvControls {
                 motion.destination = next;
                 motion.attempts = 0;
                 motion.lastTop = Integer.MIN_VALUE;
-                alignGridTile(motion);
+                showGridDestination(motion);
                 return;
             }
             int sign = motion.direction == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
@@ -700,7 +707,42 @@ public final class TvControls {
         private void beginAlignment(Target tile, Target container, int direction) {
             GridMotion motion = new GridMotion(tile, container, direction, tile);
             gridMotion = motion;
-            alignGridTile(motion);
+            showGridDestination(motion);
+        }
+
+        private void showGridDestination(GridMotion motion) {
+            Target tile = liveTile(motion.destination);
+            if (gridMotion != motion || tile == null) {
+                finishGridMotion(motion);
+                return;
+            }
+            current = tile;
+            draw();
+            // The destination receives its focus ring first. Only after a visible
+            // frame (and a small perceptible pause) does the content start moving.
+            decor.postOnAnimation(() -> decor.postDelayed(() -> {
+                if (gridMotion == motion && active && zone == Zone.CONTENT) alignGridTile(motion);
+            }, 80L));
+        }
+
+        private Rect tileArtwork(Target tile) {
+            if (tile.provider == null) {
+                // Search landing uses a full-bleed CustomImageView with a text overlay.
+                // The explicit image ID is from search_landing_tile.xml in build 1614.
+                View image = tile.view.findViewById(0x7f0a097c);
+                if (image == null && tile.view instanceof ImageView) image = tile.view;
+                if (image != null && image.getWidth() > 0 && image.getHeight() > 0) {
+                    int[] xy = new int[2];
+                    image.getLocationOnScreen(xy);
+                    return new Rect(xy[0], xy[1], xy[0] + image.getWidth(), xy[1] + image.getHeight());
+                }
+            } else if (libraryGrid) {
+                // Measure the full-width square artwork layout child, even when its
+                // accessibility semantics are merged into the album card.
+                Rect image = ComposeNodes.artworkBounds(tile.view, tile.id, tile.rawBounds);
+                if (image != null) return image;
+            }
+            return GridGeometry.artworkFallback(tile.rawBounds, libraryGrid);
         }
 
         private void alignGridTile(GridMotion motion) {
@@ -710,9 +752,10 @@ public final class TvControls {
             if (tile == null || container == null) { finishGridMotion(motion); return; }
             current = tile;
             draw();
-            // Positive scroll moves content upwards. The anchor is the tile's
-            // actual upper edge, not its center and not the focus ring's clipped edge.
-            int delta = GridGeometry.alignmentDelta(screen, tile.rawBounds);
+            // Positive scroll moves content upwards. Use only the image,
+            // excluding the text below it, and the actual gap between the bars.
+            Rect artwork = tileArtwork(tile);
+            int delta = GridGeometry.alignmentDelta(artworkViewport, artwork);
             if (Math.abs(delta) <= 2 || motion.attempts >= 4
                     || (motion.attempts > 0 && tile.rawBounds.top == motion.lastTop)) {
                 finishGridMotion(motion);
@@ -720,8 +763,30 @@ public final class TvControls {
             }
             motion.lastTop = tile.rawBounds.top;
             motion.attempts++;
-            if (!container.scrollPixels(delta)) { finishGridMotion(motion); return; }
+            if (!animateGridScroll(motion, container, delta)) { finishGridMotion(motion); return; }
             afterGridScroll(motion, () -> alignGridTile(motion));
+        }
+
+        private boolean animateGridScroll(GridMotion motion, Target container, int delta) {
+            // Compose's scroll callback already animates. For the native genre
+            // RecyclerView, animate scrollBy rather than teleporting the content.
+            if (container.provider != null) return container.scrollPixels(delta);
+            if (!container.view.canScrollVertically(delta > 0 ? 1 : -1)) return false;
+            if (nativeGridAnimator != null) nativeGridAnimator.cancel();
+            ValueAnimator animator = ValueAnimator.ofInt(0, delta);
+            nativeGridAnimator = animator;
+            animator.setDuration(170L);
+            animator.setInterpolator(new DecelerateInterpolator());
+            final int[] previous = {0};
+            animator.addUpdateListener(value -> {
+                if (gridMotion != motion || !active || zone != Zone.CONTENT) return;
+                int offset = (Integer) value.getAnimatedValue();
+                int step = offset - previous[0];
+                if (step != 0) container.view.scrollBy(0, step);
+                previous[0] = offset;
+            });
+            animator.start();
+            return true;
         }
 
         private void afterGridScroll(GridMotion motion, Runnable continuation) {
@@ -733,19 +798,24 @@ public final class TvControls {
                 if (!active || zone != Zone.CONTENT || !decor.hasWindowFocus()) { cancelGridMotion(); return; }
                 if (!refresh(true) || gridRoot == null) { cancelGridMotion(); return; }
                 continuation.run();
-            }, motion.container.provider == null ? 80L : 350L);
+            }, motion.container.provider == null ? 220L : 350L);
         }
 
         private void trackGridFocus() {
             if (current == null || current.zone != Zone.CONTENT) return;
             Rect bounds;
-            try { bounds = current.liveBounds(); }
-            catch (RuntimeException ex) { bounds = null; }
+            Rect raw;
+            try {
+                bounds = current.liveBounds();
+                raw = current.liveRawBounds();
+            } catch (RuntimeException ex) { bounds = null; raw = null; }
+            boolean rawChanged = raw != null && !current.rawBounds.equals(raw);
+            if (raw != null) current.rawBounds.set(raw);
             if (bounds == null || !bounds.intersect(contentBounds)) {
                 if (ring.getCallback() != null) decor.getOverlay().remove(ring);
                 return;
             }
-            if (!current.bounds.equals(bounds) || ring.getCallback() == null) {
+            if (rawChanged || !current.bounds.equals(bounds) || ring.getCallback() == null) {
                 current.bounds.set(bounds);
                 draw();
             }
@@ -754,6 +824,10 @@ public final class TvControls {
         private void finishGridMotion(GridMotion motion) {
             if (gridMotion != motion) return;
             gridMotion = null;
+            if (nativeGridAnimator != null) {
+                nativeGridAnimator.cancel();
+                nativeGridAnimator = null;
+            }
             draw();
             Integer next = gridKeys.pollFirst();
             if (next != null) decor.post(() -> { if (active && zone == Zone.CONTENT) shortVertical(next); });
@@ -761,6 +835,10 @@ public final class TvControls {
 
         private void cancelGridMotion() {
             gridMotion = null;
+            if (nativeGridAnimator != null) {
+                nativeGridAnimator.cancel();
+                nativeGridAnimator = null;
+            }
             gridKeys.clear();
         }
 
@@ -841,6 +919,14 @@ public final class TvControls {
             }
             final Integer playerBaseline = votes >= 2 ? row.bounds.centerY() : null;
             Rect nav = visibleBounds(topNav), bottom = visibleBounds(player);
+            artworkViewport.set(screen);
+            if (nav != null) artworkViewport.top = Math.max(screen.top, nav.bottom);
+            if (bottom != null && bottom.top > screen.centerY())
+                artworkViewport.bottom = Math.min(screen.bottom, bottom.top);
+            else if (playerBaseline != null)
+                artworkViewport.bottom = Math.min(screen.bottom,
+                        playerBaseline - Math.round(screen.height() * .06f));
+            if (artworkViewport.height() <= 0) artworkViewport.set(screen);
             contentBounds.set(screen);
             if (nav != null) contentBounds.top = Math.max(screen.top, nav.bottom + dp(2));
             if (bottom != null && bottom.top > screen.centerY())
@@ -924,7 +1010,7 @@ public final class TvControls {
             if (!bounds.intersect(screen)) return;
 
             if (ComposeNodes.isHost(view)) {
-                ComposeNodes.collect(view, screen, targets, scrollers);
+                ComposeNodes.collect(view, screen, targets, scrollers, gridRoot != null && inside(view, gridRoot));
             } else {
                 boolean scrollable = view.canScrollVertically(1) || view.canScrollVertically(-1)
                         || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1);
@@ -1017,12 +1103,17 @@ public final class TvControls {
                 if (ring.getCallback() != null) decor.getOverlay().remove(ring);
                 return;
             }
-            Rect local = new Rect(current.bounds);
-            if (zone == Zone.CONTENT && !local.intersect(contentBounds)) {
+            // Keep the actual ring geometry, then clip the drawing itself. This
+            // avoids an artificial edge when the card passes under a fixed bar.
+            Rect local = new Rect(isGridTile(current) ? current.rawBounds : current.bounds);
+            Rect clip = zone == Zone.CONTENT ? new Rect(contentBounds) : new Rect(screen);
+            if (!Rect.intersects(local, clip)) {
                 if (ring.getCallback() != null) decor.getOverlay().remove(ring);
                 return;
             }
             local.offset(-screen.left, -screen.top);
+            clip.offset(-screen.left, -screen.top);
+            ring.setClip(clip);
             ring.setBounds(local);
             if (ring.getCallback() == null) decor.getOverlay().add(ring);
             ring.invalidateSelf();
@@ -1103,6 +1194,16 @@ public final class TvControls {
             } finally { node.recycle(); }
         }
 
+        Rect liveRawBounds() {
+            if (provider != null) {
+                Rect full = ComposeNodes.fullBounds(view, id);
+                return full != null ? full : liveBounds();
+            }
+            int[] xy = new int[2];
+            view.getLocationOnScreen(xy);
+            return new Rect(xy[0], xy[1], xy[0] + view.getWidth(), xy[1] + view.getHeight());
+        }
+
         boolean canScrollVertically() {
             if (provider != null) return ComposeNodes.hasVerticalScroll(view, id);
             return view.canScrollVertically(1) || view.canScrollVertically(-1);
@@ -1169,8 +1270,28 @@ public final class TvControls {
             return selected;
         }
 
-        static int alignmentDelta(Rect screen, Rect tile) {
-            return tile.top - screen.centerY();
+        static Rect artworkFallback(Rect tile, boolean library) {
+            Rect image = new Rect(tile);
+            // Genre artwork fills a landscape card. Library albums have square
+            // artwork at the top with one or more text rows below.
+            if (library) image.bottom = image.top + Math.min(image.width(), image.height());
+            return image;
+        }
+
+        static boolean artworkChild(Rect tile, Rect candidate) {
+            int tolerance = Math.max(3, Math.round(tile.width() * .035f));
+            return candidate.width() >= tile.width() * .70f
+                    && candidate.width() <= tile.width() + tolerance
+                    && Math.abs(candidate.width() - candidate.height()) <= tolerance
+                    && candidate.left >= tile.left - tolerance
+                    && candidate.right <= tile.right + tolerance
+                    && candidate.top >= tile.top - tolerance
+                    && candidate.top <= tile.top + Math.max(tolerance, tile.height() / 7)
+                    && candidate.bottom <= tile.bottom + tolerance;
+        }
+
+        static int alignmentDelta(Rect viewport, Rect artwork) {
+            return artwork.centerY() - viewport.centerY();
         }
     }
 
@@ -1232,9 +1353,96 @@ public final class TvControls {
             }
         }
 
+        private static Method geometryMapGet, coordinatesOfNode, rootCoordinates, unclipBounds, transformToScreen, layoutChildren;
+        private static Field geometryNode, layoutField, nodeCoordinator, outerCoordinator;
+        private static Field rectLeft, rectTop, rectRight, rectBottom;
+
+        private static Object geometryNode(View host, Object map, int id) throws ReflectiveOperationException {
+            if (map == null) return null;
+            if (transformToScreen == null) {
+                ClassLoader loader = host.getClass().getClassLoader();
+                Class<?> coord = Class.forName("m1.A", false, loader);
+                Class<?> semantic = Class.forName("w1.y", false, loader);
+                geometryMapGet = map.getClass().getMethod("b", int.class);
+                geometryNode = Class.forName("w1.A", false, loader).getField("a");
+                coordinatesOfNode = semantic.getMethod("d");
+                rootCoordinates = Class.forName("F.c", false, loader).getMethod("j", coord);
+                unclipBounds = coord.getMethod("K", coord, boolean.class);
+                Class<?> rect = Class.forName("U0.d", false, loader);
+                rectLeft = rect.getField("a");
+                rectTop = rect.getField("b");
+                rectRight = rect.getField("c");
+                rectBottom = rect.getField("d");
+                Class<?> layout = Class.forName("o1.C", false, loader);
+                layoutField = semantic.getField("c");
+                layoutChildren = layout.getMethod("A");
+                nodeCoordinator = layout.getField("i0");
+                outerCoordinator = Class.forName("o1.Z", false, loader).getField("d");
+                transformToScreen = delegate.getType().getMethod("M", float.class, float.class, float.class, float.class);
+            }
+            Object entry = geometryMapGet.invoke(map, id);
+            return entry == null ? null : geometryNode.get(entry);
+        }
+
+        private static Rect coordinatesBounds(View host, Object coord) throws ReflectiveOperationException {
+            if (coord == null) return null;
+            Object root = rootCoordinates.invoke(null, coord);
+            Object rect = unclipBounds.invoke(root, coord, false);
+            if (rect == null) return null;
+            Rect actual = (Rect) transformToScreen.invoke(delegate.get(host),
+                    rectLeft.getFloat(rect), rectTop.getFloat(rect), rectRight.getFloat(rect), rectBottom.getFloat(rect));
+            return actual != null && actual.width() > 0 && actual.height() > 0 ? actual : null;
+        }
+
+        private static Rect fullBounds(View host, Object map, int id) throws ReflectiveOperationException {
+            Object node = geometryNode(host, map, id);
+            return node == null ? null : coordinatesBounds(host, coordinatesOfNode.invoke(node));
+        }
+
+        static Rect fullBounds(View host, int id) {
+            try {
+                if (delegate == null || visibleNodes == null) return null;
+                return fullBounds(host, visibleNodes.invoke(delegate.get(host)), id);
+            } catch (ReflectiveOperationException | RuntimeException ex) { return null; }
+        }
+
+        // Find the actual measured square artwork container in the unmerged
+        // Compose layout tree. This also works when album title and art are
+        // represented by a single accessibility click target.
+        static Rect artworkBounds(View host, int id, Rect tile) {
+            try {
+                Object node = geometryNode(host, visibleNodes.invoke(delegate.get(host)), id);
+                if (node == null) return null;
+                Rect best = null;
+                Object layout = layoutField.get(node);
+                Object children = layoutChildren.invoke(layout);
+                if (!(children instanceof List)) return null;
+                int[] budget = {48};
+                for (Object child : (List<?>) children) {
+                    best = bestArtwork(host, child, tile, best, 0, budget);
+                }
+                return best;
+            } catch (ReflectiveOperationException | RuntimeException ex) { return null; }
+        }
+
+        private static Rect bestArtwork(View host, Object layout, Rect tile, Rect best,
+                                        int depth, int[] budget) throws ReflectiveOperationException {
+            if (layout == null || depth > 5 || budget[0]-- <= 0) return best;
+            Rect actual = coordinatesBounds(host, outerCoordinator.get(nodeCoordinator.get(layout)));
+            if (actual != null && GridGeometry.artworkChild(tile, actual)
+                    && (best == null || actual.width() > best.width()
+                    || (actual.width() == best.width() && actual.top < best.top))) best = actual;
+            Object children = layoutChildren.invoke(layout);
+            if (children instanceof List) {
+                for (Object child : (List<?>) children)
+                    best = bestArtwork(host, child, tile, best, depth + 1, budget);
+            }
+            return best;
+        }
+
         static boolean isHost(View view) { return HOST.equals(view.getClass().getName()); }
 
-        static void collect(View view, Rect screen, List<Target> targets, List<Target> scrollers) {
+        static void collect(View view, Rect screen, List<Target> targets, List<Target> scrollers, boolean grid) {
             if (incompatible) return;
             AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
             if (provider == null) return;
@@ -1272,7 +1480,16 @@ public final class TvControls {
                             scrollers.add(item);
                         }
                         if (id != -1 && item.has(AccessibilityNodeInfo.ACTION_CLICK)
-                                && bounds.height() < screen.height() * .83f) addTarget(targets, item);
+                                && bounds.height() < screen.height() * .83f) {
+                            if (grid && bounds.width() >= screen.width() * .115f
+                                    && bounds.width() <= screen.width() * .42f) {
+                                try {
+                                    Rect complete = fullBounds(view, map, id);
+                                    if (complete != null) item.rawBounds.set(complete);
+                                } catch (ReflectiveOperationException | RuntimeException ignored) {}
+                            }
+                            addTarget(targets, item);
+                        }
                     } finally {
                         node.recycle();
                     }
@@ -1289,6 +1506,9 @@ public final class TvControls {
     private static final class FocusRing extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final float width;
+        private final Rect clip = new Rect();
+
+        void setClip(Rect bounds) { clip.set(bounds); }
 
         FocusRing(float density) { width = Math.max(4f, density * 3f); }
 
@@ -1296,6 +1516,8 @@ public final class TvControls {
             RectF frame = new RectF(getBounds());
             frame.inset(width, width);
             if (frame.isEmpty()) return;
+            int saved = canvas.save();
+            canvas.clipRect(clip);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(width * 2f);
             paint.setColor(Color.BLACK);
@@ -1303,6 +1525,7 @@ public final class TvControls {
             paint.setStrokeWidth(width);
             paint.setColor(0xff93e5ff);
             canvas.drawRoundRect(frame, width * 2, width * 2, paint);
+            canvas.restoreToCount(saved);
         }
 
         @Override public void setAlpha(int alpha) {}
