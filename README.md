@@ -4,7 +4,7 @@ Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.an
 
 ## Veröffentlichungsablauf: interne TV-Builds
 
-- APK stets als **Apple Music.apk** im Google-Drive-Ordner **Apple Music** speichern. Vorhandene Datei in-place als neue Version aktualisieren; keine zusätzlichen Dateinamen mit Datum, Buildnummer oder Gerätebezeichnung erzeugen.
+- Jeden neuen TV-Build als **separate APK-Datei** im Google-Drive-Ordner **Apple Music** speichern, mit dem Namen **Apple Music TV.N.apk** (z. B. `Apple Music TV.4.apk`). Vorhandene APK-Dateien niemals ersetzen oder löschen; alle veröffentlichten Builds bleiben erhalten. Keine Datums- oder Gerätebezeichnung im Dateinamen. Die bis TV.3 verwendete Datei `Apple Music.apk` bleibt unverändert erhalten.
 - Die installierte App trägt weiterhin das Label **Apple Music**. Die Versionsnummer steht im Manifest. `python tools/SetTvVersion.py unsigned-base.apk unsigned-versioned.apk 1` setzt für TV-Build 1 den Namen `7.0.0-TV.1` und versionCode `1615` (ursprünglicher Build 1614 + TV-Buildnummer). Bei jeder neuen Veröffentlichung die TV-Buildnummer um eins erhöhen, ausgehend vom unveränderten Basismanifest; danach ausrichten, mit dem hinterlegten Keystore signieren und prüfen.
 - Aktuelle veröffentlichte Revision: **TV.3** (`7.0.0-TV.3`, versionCode 1617). SHA-256 der APK: `6b458763f0297135b61541b214555a8d54951d400facf2c27d21384c3af27d0c`. Der neue Signaturschlüssel hat Zertifikat `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7` und bleibt für künftige Builds gleich. Der Wechsel von den bisherigen abweichend signierten APKs benötigt eine einmalige Neuinstallation. Gerätetest ausstehend.
 
