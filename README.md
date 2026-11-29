@@ -6,7 +6,14 @@ Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.an
 
 - APK stets als **Apple Music.apk** im Google-Drive-Ordner **Apple Music** speichern. Vorhandene Datei in-place als neue Version aktualisieren; keine zusätzlichen Dateinamen mit Datum, Buildnummer oder Gerätebezeichnung erzeugen.
 - Die installierte App trägt weiterhin das Label **Apple Music**. Die Versionsnummer steht im Manifest. `python tools/SetTvVersion.py unsigned-base.apk unsigned-versioned.apk 1` setzt für TV-Build 1 den Namen `7.0.0-TV.1` und versionCode `1615` (ursprünglicher Build 1614 + TV-Buildnummer). Bei jeder neuen Veröffentlichung die TV-Buildnummer um eins erhöhen, ausgehend vom unveränderten Basismanifest; danach ausrichten, mit dem hinterlegten Keystore signieren und prüfen.
-- Aktuelle veröffentlichte Revision: **TV.1**. SHA-256 der APK: `8154f7cf358d7bafd1305b945edd117029b29f52faa6f1ef5bbb23ae2d1b85e1`. Der neue Signaturschlüssel hat Zertifikat `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7` und bleibt für künftige Builds gleich. Der Wechsel von den bisherigen abweichend signierten APKs benötigt eine einmalige Neuinstallation. Gerätetest ausstehend.
+- Aktuelle veröffentlichte Revision: **TV.2** (`7.0.0-TV.2`, versionCode 1616). SHA-256 der APK: `ae6f5f0869153029f31d676e9a8d8878d7f64d25c8527b6f5971d5e4583a3f04`. Der neue Signaturschlüssel hat Zertifikat `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7` und bleibt für künftige Builds gleich. Der Wechsel von den bisherigen abweichend signierten APKs benötigt eine einmalige Neuinstallation. Gerätetest ausstehend.
+
+## TV.2 – Bildzentrierung und Fokusanimation (29.11.2026)
+
+- Genres und Mediathek: Das eigentliche Kachelbild (ohne darunterstehenden Titel) wird im vertikalen Freiraum zwischen der Unterkante der oberen Leiste und der Oberkante des Miniplayers zentriert. Bei nicht sichtbaren Lazy-Grid-Reihen wird das Ziel zunächst durch Scrollen verfügbar gemacht; natürliche Scrollgrenzen können die Zentrierung begrenzen.
+- Bei sichtbaren Zielkacheln wechselt zuerst der Fokusrahmen, nach einem Frame und 80 ms beginnt die Scrollanimation. Der Rahmen wird auf den Inhaltsbereich begrenzt; die vorhandenen Leisten bleiben unverändert im Vordergrund.
+- Aktualisierte Geometrietests, Fokuszonentest, Java-/DEX-Build, ZIP-Integrität, Ausrichtung und Signaturprüfung bestanden. Gegenüber TV.1 wurden nur Manifest und classes9.dex (außerhalb der Signaturdaten) geändert. Gerätetest ausstehend.
+- APK als neue Dateiversion unter dem unveränderten Namen [Apple Music.apk](https://drive.google.com/file/d/1Pq5HUNB95x2uVnw_6exzEa_ColQ2KrJt/view?usp=drivesdk) im bestehenden Drive-Ordner veröffentlicht. Signaturschlüssel unverändert gegenüber TV.1.
 
 ## Nachtrag: kachelspezifische TV-Navigation und Signatursicherung (29.11.2026)
 
