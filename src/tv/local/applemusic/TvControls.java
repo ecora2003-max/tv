@@ -105,7 +105,7 @@ public final class TvControls {
     }
 
     private enum Zone { CONTENT, SEARCH_HEADER, TOP, PLAYER }
-    private enum DetailRole { ARTIST, DESCRIPTION, PLAY, TRACK, HEADING, CARD, LINK, UNKNOWN }
+    enum DetailRole { ARTIST, DESCRIPTION, PLAY, SHUFFLE, DOWNLOAD, TRACK, CARD, LINK, UNKNOWN }
     private static final int DETAIL_ARTIST=0x7f0a0275, DETAIL_DESCRIPTION=0x7f0a0277,
             DETAIL_TRACK=0x7f0a027a, DETAIL_TITLE=0x7f0a0ad7,
             DETAIL_PLAY=0x7f0a01a8, DETAIL_PLAY_KNOCKOUT=0x7f0a01a9, DETAIL_PLAY_UBER=0x7f0a01ab,
@@ -232,12 +232,29 @@ public final class TvControls {
         private boolean verticalWasLong;
         private boolean skipConfirm;
         private long lastScroll;
-        private View detailRoot, openingRoot;
+        private View detailRoot, openingRoot, navigationRoot, detailBackRoot;
         private Object detailFragment;
         private String albumArtist="",albumDescription="";
         private Target openingTile;
         private long detailDeadline;
-        private boolean detailAwaiting, detailNeedsUp;
+        private boolean detailAwaiting, detailEntryPending;
+        private long detailBackDeadline, lastDetailTransitionCheck;
+        private final ArrayDeque<DetailReturn> detailHistory=new ArrayDeque<>();
+        private DetailReturn openingReturn, pendingReturn;
+        private String navigationScope="";
+        private long returnDeadline;
+        private static final class DetailReturn {
+            final Target tile;
+            final View root, grid;
+            final String label, section;
+            final int adapterPosition;
+            final Target container;
+            int attempts;
+            DetailReturn(Target tile,View root,View grid,String label,String section,int adapterPosition,Target container){
+                this.tile=tile;this.root=root;this.grid=grid;this.label=label;this.section=section;
+                this.adapterPosition=adapterPosition;this.container=container;
+            }
+        }
         private int libraryTileGap;
         private final List<Target> detailTargets=new ArrayList<>(), detailText=new ArrayList<>();
         private final List<DetailBlock> detailBlocks=new ArrayList<>();
@@ -259,7 +276,9 @@ public final class TvControls {
             Target shelf;
             String key;
             int top() { int top=Integer.MAX_VALUE; for(Target t:items)top=Math.min(top,t.rawBounds.top);return top; }
-            boolean carousel(){return shelf!=null || items.get(0).detailRole==DetailRole.CARD;}
+            boolean carousel(){return items.get(0).detailRole==DetailRole.CARD;}
+            boolean headerControls(){return DetailGeometry.isHeaderAction(items.get(0).detailRole);}
+            int bottom(){int y=Integer.MIN_VALUE;for(Target t:items)y=Math.max(y,t.rawBounds.bottom);return y;}
         }
 
         private static final class DetailMotion {
@@ -267,7 +286,9 @@ public final class TvControls {
             final Target origin;
             Target destination, container;
             String shelfKey;
-            int attempts, alignmentAttempts, oldAxis=Integer.MIN_VALUE, estimatedAxis;
+            int attempts, alignmentAttempts, oldAxis=Integer.MIN_VALUE, estimatedAxis, lastDeltaSign;
+            Target seekAnchor;
+            int seekAnchorAxis, requestedStep;
             DetailMotion(int direction,Target origin){this.direction=direction;this.origin=origin;}
             boolean horizontal(){return direction==KeyEvent.KEYCODE_DPAD_LEFT || direction==KeyEvent.KEYCODE_DPAD_RIGHT;}
             int sign(){return direction==KeyEvent.KEYCODE_DPAD_DOWN || direction==KeyEvent.KEYCODE_DPAD_RIGHT?1:-1;}
@@ -292,7 +313,8 @@ public final class TvControls {
             decor.getViewTreeObserver().addOnPreDrawListener(() -> {
                 layoutChanged = false;
                 updateSearch();
-                if(detailAwaiting || detailRoot!=null&&!detailRoot.isShown()) updateDetailState();
+                if(detailAwaiting || detailEntryPending || pendingReturn!=null || detailBackRoot!=null
+                        || detailRoot!=null&&!detailRoot.isShown()) updateDetailState();
                 if (!imeVisible() && !layoutChanged) updateTopActions();
                 if (gridMotion != null || recentMotion != null || categoryJump || detailMotion != null) trackGridFocus();
                 // A changed header margin or initial list padding requires a
@@ -887,7 +909,13 @@ public final class TvControls {
             if ((libraryGrid && isGridTile(selected)) ||
                     (detailRoot!=null && selected.detailRole==DetailRole.CARD)) {
                 openingTile=selected;openingRoot=detailRoot;
-                detailAwaiting=true;detailNeedsUp=false;
+                Target container=libraryGrid?gridContainer(selected):null;
+                if(selected.provider==null && !hasDetailLabel(selected))selected.label=firstNativeText(selected.view,0);
+                int position=container!=null&&container.provider==null&&container.view instanceof ViewGroup
+                        ?adapterPosition((ViewGroup)container.view,selected.view):-1;
+                openingReturn=new DetailReturn(selected,detailRoot,gridRoot,detailLabel(selected),section,position,container);
+                detailAwaiting=true;detailEntryPending=false;
+                detailBackRoot=null;pendingReturn=null;
                 detailDeadline=SystemClock.uptimeMillis()+3500;
                 cancelGridMotion();cancelDetailMotion();
                 remembered.put(Zone.CONTENT,selected);
@@ -999,44 +1027,138 @@ public final class TvControls {
         }
 
         private void restoreOpeningTile(){
-            detailAwaiting=false;detailNeedsUp=false;
-            Target previous=openingTile;openingTile=null;openingRoot=null;
+            detailAwaiting=false;detailEntryPending=false;
+            Target previous=openingTile;openingTile=null;openingRoot=null;openingReturn=null;
             active=true;zone=Zone.CONTENT;current=previous;refresh(true);
         }
 
+        // A real fragment transition, not a timed synthetic click, starts
+        // automatic Play focus. Back is still dispatched to the unmodified app.
         private void updateDetailState(){
             View next=null;
             detailFragment=null;
             try{next=findDetailRoot(activity.getClass().getMethod("M").invoke(activity),0);}
             catch(ReflectiveOperationException|RuntimeException ignored){}
-            if(next!=detailRoot) {
-                cancelDetailMotion();shelfMemory.clear();shelfAliases.clear();detailBlocks.clear();detailTargets.clear();
+            long now=SystemClock.uptimeMillis();
+            View previous=detailRoot;
+            boolean changed=next!=previous;
+            if(changed){
+                cancelDetailMotion();detailBlocks.clear();detailTargets.clear();
                 detailRoot=next;albumArtist="";albumDescription="";
-                if(next==null)detailNeedsUp=false;
-                // A different album is a different focus scope.
-                if(next!=null && !detailAwaiting){current=null;zone=Zone.CONTENT;}
+                if(detailBackRoot!=null && previous==detailBackRoot){
+                    detailBackRoot=null;detailEntryPending=false;
+                    DetailReturn hop=detailHistory.peekLast();
+                    if(hop!=null && (hop.root==next || (hop.root==null && next==null)
+                            || (hop.root!=null && next!=null))){
+                        pendingReturn=detailHistory.removeLast();
+                        returnDeadline=now+4500L;
+                        active=false;current=null;zone=Zone.CONTENT;draw();
+                    }
+                }
+                if(detailAwaiting && next!=null && next!=openingRoot){
+                    if(openingReturn!=null)detailHistory.addLast(openingReturn);
+                    openingReturn=null;openingTile=null;openingRoot=null;
+                    detailAwaiting=false;detailEntryPending=true;detailDeadline=now+3500L;
+                    active=false;current=null;zone=Zone.CONTENT;draw();
+                }else if(next!=null && pendingReturn==null && !detailAwaiting && active){
+                    detailEntryPending=true;detailDeadline=now+3500L;
+                    active=false;current=null;zone=Zone.CONTENT;draw();
+                }else if(next==null && pendingReturn==null && !detailAwaiting){
+                    detailEntryPending=false;
+                }
             }
-            if(detailAwaiting && detailRoot!=null && detailRoot!=openingRoot){
-                detailAwaiting=false;detailNeedsUp=true;openingTile=null;openingRoot=null;
-                active=false;current=null;zone=Zone.CONTENT;draw();
-            } else if(detailAwaiting && SystemClock.uptimeMillis()>=detailDeadline)restoreOpeningTile();
+            if(detailBackRoot!=null && now>=detailBackDeadline)detailBackRoot=null;
+            if(detailAwaiting&&now>=detailDeadline){restoreOpeningTile();return;}
+            if(now-lastDetailTransitionCheck>=90L && (detailEntryPending || pendingReturn!=null)){
+                lastDetailTransitionCheck=now;
+                if(pendingReturn!=null)restoreDetailReturn(now);
+                else if(detailEntryPending)firstDetailFocus(now>=detailDeadline);
+            }
+            if(detailAwaiting||detailEntryPending||pendingReturn!=null||detailBackRoot!=null)
+                decor.postInvalidateDelayed(90L);
         }
 
-        private boolean firstDetailFocus(){
-            active=true;zone=Zone.CONTENT;current=null;
+        private Target detailControl(DetailRole role){
+            for(DetailBlock b:detailBlocks)for(Target t:b.items)if(t.detailRole==role)return t;
+            return null;
+        }
+
+        private boolean firstDetailFocus(boolean deadline){
+            if(detailRoot==null){detailEntryPending=false;return false;}
             refresh(false);
-            Target first=null;
-            for(DetailBlock b:detailBlocks)for(Target t:b.items)
-                if(t.detailRole==DetailRole.ARTIST&&first==null)first=t;
-            if(first==null && !detailBlocks.isEmpty()) first=detailBlocks.get(0).items.get(0);
-            if(first==null){active=false;draw();return false;}
-            detailNeedsUp=false;active=true;zone=Zone.CONTENT;current=first;draw();
+            Target first=detailControl(DetailRole.PLAY);
+            if(first==null && deadline){
+                // Some collection pages lack Play; choose a real visible action only.
+                if(!detailBlocks.isEmpty())first=shelfSelection(detailBlocks.get(0));
+            }
+            if(first==null){if(deadline)detailEntryPending=false;return false;}
+            detailEntryPending=false;active=true;zone=Zone.CONTENT;current=first;draw();
             if(first.rawBounds.top<artworkViewport.top || first.rawBounds.bottom>artworkViewport.bottom){
                 DetailMotion m=new DetailMotion(KeyEvent.KEYCODE_DPAD_UP,first);
                 m.destination=first;m.container=detailContainer(first,false);detailMotion=m;
                 decor.postOnAnimation(()->decor.postDelayed(()->alignDetail(m),80L));
             }
             return true;
+        }
+
+        private Target returnTile(DetailReturn hop){
+            if(!hop.section.equals(section))return null;
+            List<Target> candidates=hop.root==null?gridTiles:detailTargets;
+            Target labelMatch=null;
+            for(Target t:candidates){
+                if(hop.root==null && (!libraryGrid || !inside(t.view,gridRoot)))continue;
+                if(t.provider==null && !hasDetailLabel(t))t.label=firstNativeText(t.view,0);
+                String label=detailLabel(t);
+                if(t.sameControl(hop.tile) && (hop.label.equals(label)&&!hop.label.isEmpty()
+                        || hop.label.isEmpty() && (hop.root!=null?detailRoot==hop.root:gridRoot==hop.grid)))return t;
+                if(!hop.label.isEmpty() && hop.label.equals(label)
+                        && (labelMatch==null||Math.abs(t.rawBounds.centerY()-hop.tile.rawBounds.centerY())<
+                        Math.abs(labelMatch.rawBounds.centerY()-hop.tile.rawBounds.centerY())))labelMatch=t;
+            }
+            return labelMatch;
+        }
+
+        private void restoreDetailReturn(long now){
+            DetailReturn hop=pendingReturn;
+            if(hop==null)return;
+            refresh(false);
+            Target found=returnTile(hop);
+            if(found!=null){
+                pendingReturn=null;active=true;zone=Zone.CONTENT;current=found;
+                mainReturn.put(section,found);remembered.put(Zone.CONTENT,found);draw();
+                if(hop.root==null && !Rect.intersects(found.rawBounds,contentBounds)){
+                    Target container=gridContainer(found);
+                    if(container!=null)beginAlignment(found,container,KeyEvent.KEYCODE_DPAD_DOWN);
+                }
+                return;
+            }
+            if(hop.root==null && hop.section.equals(section) && libraryGrid && gridRoot!=null && hop.attempts++<20){
+                Target container=hop.container==null?null:liveContainer(hop.container);
+                if(container==null)for(Target c:scrollers)if(inside(c.view,gridRoot)
+                        && c.rawBounds.height()>contentBounds.height()/2 && (c.provider!=null?ComposeNodes.hasVerticalScroll(c.view,c.id):c.view.canScrollVertically(1)||c.view.canScrollVertically(-1))){
+                    container=c;break;
+                }
+                if(container!=null){
+                    if(hop.adapterPosition>=0 && container.provider==null && hop.attempts==1){
+                        try{
+                            Object lm=container.view.getClass().getMethod("getLayoutManager").invoke(container.view);
+                            lm.getClass().getMethod("scrollToPositionWithOffset",int.class,int.class).invoke(lm,
+                                    hop.adapterPosition,Math.max(0,hop.tile.rawBounds.top-container.rawBounds.top));
+                        }catch(ReflectiveOperationException|RuntimeException ignored){}
+                    }else if(!hop.label.isEmpty() && hop.attempts%3==0){
+                        // Normal Back preserves the native scroll state. If it
+                        // was recreated, search forward from the visible grid
+                        // by identity rather than choosing an unrelated tile.
+                        if(container.provider!=null && ComposeNodes.canScrollDirection(container.view,container.id,1)
+                                || container.provider==null&&container.view.canScrollVertically(1))
+                            container.scrollPixels(Math.max(dp(48),contentBounds.height()*2/3));
+                    }
+                }
+            }
+            if(now>=returnDeadline){
+                pendingReturn=null;active=true;zone=Zone.CONTENT;current=null;
+                refresh(true);
+            }
         }
 
         private static String cleanDetailText(Object text){
@@ -1068,10 +1190,8 @@ public final class TvControls {
         }
 
         private boolean excludedDetailAction(Target t){
-            return labelIs(t,MORE_OPTIONS) || labelIs(t,0x7f140a0e)
+            return labelIs(t,MORE_OPTIONS)
                     || t.provider==null && (t.view.getId()==0x7f0a0b0c || t.view.getId()==0x7f0a076c
-                    || t.view.getId()==0x7f0a0316 || t.view.getId()==0x7f0a01ad
-                    || t.view.getId()==0x7f0a01ae || t.view.getId()==0x7f0a01af
                     || t.view.getId()==0x7f0a0623 || t.view.getId()==0x7f0a0634);
         }
 
@@ -1084,9 +1204,7 @@ public final class TvControls {
             if(t.heading || id==0x7f0a0655 || id==0x7f0a0654 || id==0x7f0a0651)return true;
             if(!hasDetailLabel(t))return false;
             String label=t.label.toString().trim().toLowerCase(java.util.Locale.ROOT);
-            return label.startsWith("more by ") || label.startsWith("more from ") || label.startsWith("you might also like")
-                    || label.startsWith("mehr von ") || label.startsWith("das könnte dir") || label.startsWith("das gefällt dir")
-                    || label.startsWith("ähnliche ") || label.startsWith("weitere von ");
+            return DetailGeometry.isShelfHeading(label);
         }
 
         private boolean detailPlay(Target t){
@@ -1095,7 +1213,28 @@ public final class TvControls {
                     ||id==DETAIL_HEADER_PLAY||id==DETAIL_PLAYBACK||labelIs(t,DETAIL_PLAY_LABEL)
                     ||labelIs(t,0x7f1407dc)||labelIs(t,0x7f140244)
                     ||hasDetailLabel(t) && ("play".equalsIgnoreCase(t.label.toString().trim())
-                    ||"wiedergabe".equalsIgnoreCase(t.label.toString().trim()));
+                    ||"wiedergabe".equalsIgnoreCase(t.label.toString().trim())
+                    ||"wiedergeben".equalsIgnoreCase(t.label.toString().trim()));
+        }
+
+        private boolean detailShuffle(Target t){
+            int id=t.provider==null?t.view.getId():0;
+            String label=detailLabel(t).toLowerCase(java.util.Locale.ROOT);
+            return id==0x7f0a01ad||id==0x7f0a01ae||id==0x7f0a01af
+                    ||labelIs(t,0x7f140a0e)||labelIs(t,0x7f140a0f)
+                    ||label.equals("shuffle play")||label.equals("zufällige wiedergabe")||label.equals("zufällig wiedergeben");
+        }
+
+        private boolean detailDownload(Target t){
+            int id=t.provider==null?t.view.getId():0;
+            String label=detailLabel(t).toLowerCase(java.util.Locale.ROOT);
+            return id==0x7f0a0316||id==0x7f0a0071||id==0x7f0a0317||id==0x7f0a0a48
+                    ||id==0x7f0a0a49||id==0x7f0a0a4a
+                    ||labelIs(t,0x7f14046d)||labelIs(t,0x7f140229)||labelIs(t,0x7f14022a)
+                    ||labelIs(t,0x7f140246)||labelIs(t,0x7f140247)
+                    ||label.startsWith("download")||label.startsWith("herunterladen")
+                    ||label.contains("album herunterladen")||label.contains("playlist herunterladen")
+                    ||label.equals("geladen")||label.equals("heruntergeladen");
         }
 
         private CharSequence firstNativeText(View v,int depth){
@@ -1148,9 +1287,19 @@ public final class TvControls {
                     && ComposeNodes.descendsFrom(container.view,container.id,item.id);
         }
 
+        private static boolean nativeHorizontalShelf(View v){
+            // Native RecyclerView LayoutManager orientation remains true
+            // even if all the cards currently fit within the viewport.
+            if(!(v instanceof ViewGroup))return false;
+            try{
+                Object lm=v.getClass().getMethod("getLayoutManager").invoke(v);
+                return lm!=null && Boolean.TRUE.equals(lm.getClass().getMethod("canScrollHorizontally").invoke(lm));
+            }catch(ReflectiveOperationException|RuntimeException ex){return false;}
+        }
+
         private boolean scrollableDetail(Target t,boolean horizontal){
             return t.provider!=null?ComposeNodes.hasAxisScroll(t.view,t.id,horizontal):
-                    horizontal?(t.view.canScrollHorizontally(1)||t.view.canScrollHorizontally(-1)):
+                    horizontal?(t.view.canScrollHorizontally(1)||t.view.canScrollHorizontally(-1)||nativeHorizontalShelf(t.view)):
                     (t.view.canScrollVertically(1)||t.view.canScrollVertically(-1));
         }
 
@@ -1159,7 +1308,7 @@ public final class TvControls {
             if(cache.containsKey(item))return cache.get(item);
             Target best=null;
             for(Target t:scrollers) {
-                if(!inside(t.view,detailRoot)||!scrollableDetail(t,horizontal))continue;
+                if(!inside(t.view,navigationRoot)||!scrollableDetail(t,horizontal))continue;
                 if(!containsDetail(t,item))continue;
                 if(best==null||t.area()<best.area())best=t;
             }
@@ -1173,7 +1322,7 @@ public final class TvControls {
                 if(best==null||t.area()<best.area())best=t;
             }
             if(best==null && !horizontal)for(Target t:scrollers) {
-                if(inside(t.view,detailRoot)&&scrollableDetail(t,false)
+                if(inside(t.view,navigationRoot)&&scrollableDetail(t,false)
                         &&(best==null||t.area()>best.area()))best=t;
             }
             cache.put(item,best);
@@ -1215,17 +1364,18 @@ public final class TvControls {
             readAlbumHeader();
             List<Target> candidates=new ArrayList<>(), headings=new ArrayList<>();
             for(Target t:raw){
-                if(t.zone!=Zone.CONTENT||!inside(t.view,detailRoot)||excludedDetailAction(t))continue;
+                if(t.zone!=Zone.CONTENT||!inside(t.view,detailRoot)||excludedDetailAction(t)
+                        || t.readOnly || !t.has(AccessibilityNodeInfo.ACTION_CLICK))continue;
                 if(t.rawBounds.height()<dp(10)|| t.rawBounds.width()<dp(12))continue;
                 if(t.provider==null && !hasDetailLabel(t)){
                     View title=t.view.findViewById(DETAIL_TITLE);
                     t.label=title instanceof android.widget.TextView?((android.widget.TextView)title).getText():firstNativeText(t.view,0);
                 }
-                if(detailHeading(t)){t.detailRole=DetailRole.HEADING;headings.add(t);}
+                if(detailHeading(t))headings.add(t);
                 else candidates.add(t);
             }
             for(Target t:detailText)if(detailHeading(t) && inside(t.view,detailRoot)){
-                t.detailRole=DetailRole.HEADING;headings.add(t);
+                headings.add(t);
             }
             candidates.sort((a,b)->{int v=Integer.compare(a.rawBounds.top,b.rawBounds.top);
                 return v!=0?v:Integer.compare(a.rawBounds.left,b.rawBounds.left);});
@@ -1233,7 +1383,8 @@ public final class TvControls {
             boolean exactArtist=false;
             for(Target t:candidates){
                 int id=nativeDetailId(t);
-                if(detailPlay(t) && (play==null || t.rawBounds.top<play.rawBounds.top))play=t;
+                if(detailPlay(t) && detailContainer(t,true)==null
+                        && (play==null || t.rawBounds.top<play.rawBounds.top))play=t;
                 if(id==DETAIL_ARTIST || id==0x7f0a0633 || id==0x7f0a0645){
                     if(artist==null||t.rawBounds.top<artist.rawBounds.top)artist=t;
                     exactArtist=true;
@@ -1256,7 +1407,7 @@ public final class TvControls {
                 for(Target t:candidates)if(nativeDetailId(t)==DETAIL_TRACK)firstTrackTop=Math.min(firstTrackTop,t.rawBounds.top);
                 for(Target t:candidates) {
                     Rect r=t.rawBounds;String label=detailLabel(t);
-                    if(t==play||t==artist||t==description||label.isEmpty()||r.top>=firstTrackTop
+                    if(t==play||t==artist||t==description||detailShuffle(t)||detailDownload(t)||label.isEmpty()||r.top>=firstTrackTop
                             ||r.centerY()>play.rawBounds.centerY()-dp(4)||r.height()>screen.height()*.28f
                             ||detailContainer(t,true)!=null||detailHeading(t)||labelIs(t,DETAIL_FULL_ALBUM))continue;
                     boolean descriptive=label.length()>65 || label.contains("\n") && label.length()>38;
@@ -1270,7 +1421,7 @@ public final class TvControls {
                     Target compact=null;int maxY=description!=null?description.rawBounds.top:play.rawBounds.top;
                     for(Target t:candidates){
                         Rect r=t.rawBounds;String label=detailLabel(t);
-                        if(t==play|| t==description||label.length()==0||label.length()>65||label.contains("\n")
+                        if(t==play|| t==description||detailShuffle(t)||detailDownload(t)||label.length()==0||label.length()>65||label.contains("\n")
                                 ||r.bottom>maxY+dp(4)||r.height()>dp(65)||r.width()>screen.width()*.65f
                                 ||detailContainer(t,true)!=null||detailHeading(t))continue;
                         if(compact==null || r.bottom>compact.rawBounds.bottom)compact=t;
@@ -1278,7 +1429,7 @@ public final class TvControls {
                     if(compact!=null)artist=compact;
                 }
                 if(artist!=null&&description==null){
-                    for(Target t:candidates)if(t!=play&&t!=artist&&hasDetailLabel(t)
+                    for(Target t:candidates)if(t!=play&&t!=artist&&!detailShuffle(t)&&!detailDownload(t)&&hasDetailLabel(t)
                             && t.rawBounds.top>=artist.rawBounds.bottom-dp(3)
                             &&t.rawBounds.bottom<=play.rawBounds.top+dp(8)
                             &&t.rawBounds.width()>=screen.width()*.26f
@@ -1288,18 +1439,48 @@ public final class TvControls {
             if(artist!=null&&play!=null&&artist.rawBounds.centerY()>play.rawBounds.centerY())artist=null;
             if(description!=null&&play!=null&&description.rawBounds.centerY()>play.rawBounds.centerY()+dp(8))description=null;
             if(artist!=null){artist.detailRole=DetailRole.ARTIST;appendDetailBlock(artist);}
+            // Description remains a genuine action when present, but the
+            // direct Play ↔ Artist route never stops on it.
             if(description!=null&&description!=artist){description.detailRole=DetailRole.DESCRIPTION;appendDetailBlock(description);}
-            if(play!=null){play.detailRole=DetailRole.PLAY;appendDetailBlock(play);}
-            int playTop=play==null?Integer.MIN_VALUE:play.rawBounds.top;
+            Target shuffle=null,download=null;
+            if(play!=null){
+                int leftDistance=Integer.MAX_VALUE,rightDistance=Integer.MAX_VALUE;
+                for(Target t:candidates){
+                    if(t==play||t==artist||t==description||detailContainer(t,true)!=null
+                            || Math.abs(t.rawBounds.centerY()-play.rawBounds.centerY())>Math.max(dp(30),play.rawBounds.height()/2))continue;
+                    int dx=t.rawBounds.centerX()-play.rawBounds.centerX();
+                    if(dx<0 && detailShuffle(t) && -dx<leftDistance){shuffle=t;leftDistance=-dx;}
+                    if(dx>0 && detailDownload(t) && dx<rightDistance){download=t;rightDistance=dx;}
+                }
+                // Icon-only buttons can expose no translated label, but must
+                // be compact and aligned immediately beside the Play button.
+                for(Target t:candidates){
+                    if(t==play||t==artist||t==description||hasDetailLabel(t)
+                            ||t.rawBounds.height()>play.rawBounds.height()+dp(12)
+                            ||t.rawBounds.width()>Math.max(dp(80),play.rawBounds.width())
+                            ||Math.abs(t.rawBounds.centerY()-play.rawBounds.centerY())>dp(16)
+                            ||detailContainer(t,true)!=null)continue;
+                    int dx=t.rawBounds.centerX()-play.rawBounds.centerX();
+                    if(dx<0 && shuffle==null)shuffle=t;
+                    if(dx>0 && download==null)download=t;
+                }
+                DetailBlock controls=new DetailBlock();
+                if(shuffle!=null){shuffle.detailRole=DetailRole.SHUFFLE;controls.items.add(shuffle);}
+                play.detailRole=DetailRole.PLAY;controls.items.add(play);
+                if(download!=null){download.detailRole=DetailRole.DOWNLOAD;controls.items.add(download);}
+                detailBlocks.add(controls);detailTargets.addAll(controls.items);
+            }
             List<DetailBlock> body=new ArrayList<>();
             for(Target t:candidates){
-                if(t==artist||t==description||t==play)continue;
+                if(t==artist||t==description||t==play||t==shuffle||t==download)continue;
                 Rect r=t.rawBounds;
                 if(play!=null&&r.centerY()<=play.rawBounds.centerY()+dp(4))continue;
                 Target shelf=detailContainer(t,true);
                 int id=nativeDetailId(t);
-                if(detailPlay(t)||id==DETAIL_ARTIST||id==DETAIL_DESCRIPTION)continue;
-                if(labelIs(t,DETAIL_FULL_ALBUM)){t.detailRole=DetailRole.LINK;}
+                if(id==DETAIL_ARTIST||id==DETAIL_DESCRIPTION
+                        ||r.width()<dp(120)&&r.height()<dp(100)
+                        &&(detailPlay(t)||detailShuffle(t)||detailDownload(t)))continue;
+                if(labelIs(t,DETAIL_FULL_ALBUM)||DetailGeometry.isCompleteAlbum(detailLabel(t))){t.detailRole=DetailRole.LINK;}
                 else if(detailCard(t,shelf))t.detailRole=DetailRole.CARD;
                 else if(id==DETAIL_TRACK || r.width()>=screen.width()*.45f
                         && r.height()<screen.height()*.23f && !t.readOnly)t.detailRole=DetailRole.TRACK;
@@ -1317,6 +1498,16 @@ public final class TvControls {
                     nested=true;break;
                 }
                 if(nested&&t.detailRole!=DetailRole.CARD)continue;
+                if(t.detailRole==DetailRole.CARD && shelf!=null){
+                    for(Target other:candidates)if(other!=t&&other!=play&&other!=artist
+                            &&other.rawBounds.contains(r)&&other.area()>t.area()*1.7
+                            &&other.rawBounds.width()<screen.width()*.80f
+                            &&detailContainer(other,true)==shelf
+                            &&(other.provider==null?inside(t.view,other.view):other.view==t.view)){
+                        nested=true;break;
+                    }
+                    if(nested)continue;
+                }
                 DetailBlock block=null;
                 if(t.detailRole==DetailRole.CARD)for(DetailBlock b:body){
                     if(b.items.get(0).detailRole!=DetailRole.CARD)continue;
@@ -1328,63 +1519,80 @@ public final class TvControls {
                 if(block==null){block=new DetailBlock();block.shelf=shelf;body.add(block);}
                 block.items.add(t);
             }
-            // Add a heading for every shelf, including read-only text nodes
-            // that aren't action targets. Never invent buttons for labels.
-            for(DetailBlock b:body)if(b.items.get(0).detailRole==DetailRole.CARD){
-                Target closest=null;int nearest=Integer.MAX_VALUE;
-                List<Target> texts=new ArrayList<>(headings);texts.addAll(detailText);
-                for(Target t:texts){
-                    if(t==artist||t==description||t==play||!hasDetailLabel(t)
-                            ||detailLabel(t).length()>100||t.rawBounds.top<playTop
-                            || t.rawBounds.height()>dp(65))continue;
-                    boolean nestedText=false;
-                    for(DetailBlock itemBlock:body)for(Target item:itemBlock.items)
-                        if(item!=t&&(item.detailRole==DetailRole.TRACK||item.detailRole==DetailRole.CARD)
-                                &&item.rawBounds.contains(t.rawBounds)){nestedText=true;break;}
-                    if(nestedText)continue;
-                    int d=b.top()-t.rawBounds.bottom;
-                    if(d>=-dp(4)&&d<dp(75)&&d<nearest
-                            &&t.rawBounds.left<=b.items.get(0).rawBounds.left+dp(55)){
-                        closest=t;nearest=d;
-                    }
-                }
-                if(closest!=null){
-                    // Prefer the real clickable section control when its
-                    // text is separately exposed by the accessibility tree.
-                    for(Target c:candidates)if(c!=closest && c!=play && c!=artist
-                            && c!=description && c.rawBounds.contains(closest.rawBounds)
-                            && c.rawBounds.height()<dp(85)&&!excludedDetailAction(c)){
-                        closest=c;break;
-                    }
-                    closest.detailRole=DetailRole.HEADING;
-                    boolean present=false;
-                    for(Target h:headings)if(h.rawBounds.equals(closest.rawBounds)||sameDetail(h,closest))present=true;
-                    if(!present)headings.add(closest);
-                }
-                b.key=resolveShelfKey(b,closest);
+            finishShelfBlocks(body,headings);
+        }
+
+        private Target shelfHeading(DetailBlock b,List<Target> headings){
+            Target closest=null;int nearest=Integer.MAX_VALUE;
+            for(Target t:headings){
+                if(!hasDetailLabel(t)||t.rawBounds.height()>dp(85))continue;
+                int d=b.top()-t.rawBounds.bottom;
+                // The title is metadata; do not add it to detailTargets even
+                // when the app offers a separate "see all" click action.
+                if(d>=-dp(4)&&d<=dp(120)&&d<nearest){closest=t;nearest=d;}
             }
-            for(Target h:headings){
-                if(h.rawBounds.centerY()<=playTop)continue;
-                boolean duplicate=false;
-                for(DetailBlock b:body)if(b.items.get(0).detailRole==DetailRole.HEADING
-                        &&(sameDetail(b.items.get(0),h)||b.items.get(0).rawBounds.equals(h.rawBounds)
-                        ||detailLabel(h).equals(detailLabel(b.items.get(0))) && Math.abs(b.top()-h.rawBounds.top)<dp(12)))duplicate=true;
-                if(!duplicate){DetailBlock b=new DetailBlock();b.items.add(h);body.add(b);}
-            }
+            return closest;
+        }
+
+        private void finishShelfBlocks(List<DetailBlock> body,List<Target> headings){
             body.sort((a,b)->{int d=Integer.compare(a.top(),b.top());return d!=0?d:
                     Integer.compare(a.items.get(0).rawBounds.left,b.items.get(0).rawBounds.left);});
             for(DetailBlock b:body){
                 b.items.sort((a,c)->Integer.compare(a.rawBounds.left,c.rawBounds.left));
-                if(b.key!=null){
+                if(b.carousel()){
+                    b.key=resolveShelfKey(b,shelfHeading(b,headings));
                     ShelfMemory m=shelfMemory.get(b.key);
                     if(m==null){m=new ShelfMemory();shelfMemory.put(b.key,m);}
                     if(m.anchorOffset==Integer.MIN_VALUE){
                         int left=b.shelf!=null?b.shelf.rawBounds.left:contentBounds.left;
+                        // If the first visible card is clipped at the left
+                        // edge, align to the shelf start, not the clipped card.
                         m.anchorOffset=Math.max(0,b.items.get(0).rawBounds.left-left);
                     }
                 }
                 detailBlocks.add(b);detailTargets.addAll(b.items);
             }
+        }
+
+        private void buildMainShelfBlocks(List<Target> raw){
+            detailBlocks.clear();detailTargets.clear();
+            horizontalContainers.clear();verticalContainers.clear();
+            List<Target> headings=new ArrayList<>(), real=new ArrayList<>();
+            for(Target t:raw){
+                if(t.zone!=Zone.CONTENT||t.readOnly||!t.has(AccessibilityNodeInfo.ACTION_CLICK)
+                        ||!inside(t.view,navigationRoot)||excludedDetailAction(t))continue;
+                if(t.provider==null&&!hasDetailLabel(t))t.label=firstNativeText(t.view,0);
+                if(detailHeading(t)){headings.add(t);continue;}
+                if(t.rawBounds.width()<dp(22)||t.rawBounds.height()<dp(18))continue;
+                real.add(t);
+            }
+            for(Target t:detailText)if(detailHeading(t)&&inside(t.view,navigationRoot))headings.add(t);
+            real.sort((a,b)->{int dy=Integer.compare(a.rawBounds.top,b.rawBounds.top);return dy!=0?dy:Integer.compare(a.rawBounds.left,b.rawBounds.left);});
+            List<DetailBlock> blocks=new ArrayList<>();
+            for(Target t:real){
+                Target shelf=detailContainer(t,true);
+                boolean tile=detailCard(t,shelf);
+                Rect r=t.rawBounds;
+                // Omit a nested click (e.g. a three-dot or play overlay on
+                // an artwork card), but retain the card's real click target.
+                boolean nested=false;
+                for(Target other:real)if(other!=t&&other.rawBounds.contains(r)
+                        &&other.area()>t.area()*1.7&&other.rawBounds.height()<screen.height()*.70f
+                        &&(other.provider==null?inside(t.view,other.view):other.view==t.view)
+                        && detailContainer(other,true)==shelf){nested=true;break;}
+                if(nested)continue;
+                if(r.width()>=screen.width()*.93f&&r.height()>screen.height()*.65f)continue;
+                DetailBlock block=null;
+                t.detailRole=tile?DetailRole.CARD:DetailRole.LINK;
+                if(tile)for(DetailBlock b:blocks)if(b.carousel()
+                        &&(shelf!=null && b.shelf!=null && shelf.sameControl(b.shelf)
+                        || shelf==null && b.shelf==null && sameRow(r,b.items.get(0).rawBounds,dp(14)))){
+                    block=b;break;
+                }
+                if(block==null){block=new DetailBlock();block.shelf=tile?shelf:null;blocks.add(block);}
+                block.items.add(t);
+            }
+            finishShelfBlocks(blocks,headings);
         }
 
         private String resolveShelfKey(DetailBlock b,Target heading){
@@ -1401,23 +1609,23 @@ public final class TvControls {
                 }
                 if(physical==null)physical="shelf:"+System.identityHashCode(b.shelf.view)+":"+b.shelf.id;
             }
-            String key=heading==null?null:"heading:"+detailLabel(heading);
-            if(key!=null && key.equals("heading:"))key=null;
-            String known=physical==null?null:shelfAliases.get(physical);
-            if(known!=null&&(key==null||!shelfMemory.containsKey(key)))key=known;
+            String key=heading==null||detailLabel(heading).isEmpty()?null:navigationScope+":heading:"+detailLabel(heading);
+            String alias=physical==null?null:navigationScope+":"+physical;
+            String known=alias==null?null:shelfAliases.get(alias);
+            if(known!=null && key==null)key=known;
             if(key==null){
                 // A lazy Compose shelf can be recreated after scrolling
                 // vertically. Retain the mapping using the visible selection.
                 String match=null;
                 for(java.util.Map.Entry<String,ShelfMemory> e:shelfMemory.entrySet())
-                    if(e.getValue().selected!=null)for(Target item:b.items)
+                    if(e.getKey().startsWith(navigationScope+":") && e.getValue().selected!=null)for(Target item:b.items)
                         if(!detailLabel(item).isEmpty()&&detailLabel(item).equals(detailLabel(e.getValue().selected))){
                             if(match==null||match.equals(e.getKey()))match=e.getKey();else match="";
                         }
                 if(match!=null&&!match.isEmpty())key=match;
             }
-            if(key==null)key=physical==null?"row:"+detailLabel(b.items.get(0)):physical;
-            if(physical!=null)shelfAliases.put(physical,key);
+            if(key==null)key=navigationScope+":"+(physical==null?"row:"+detailLabel(b.items.get(0)):physical);
+            if(alias!=null)shelfAliases.put(alias,key);
             return key;
         }
 
@@ -1427,6 +1635,11 @@ public final class TvControls {
         }
 
         private Target shelfSelection(DetailBlock b){
+            if(b.headerControls()){
+                List<DetailRole> roles=new ArrayList<>();
+                for(Target t:b.items)roles.add(t.detailRole);
+                return b.items.get(DetailGeometry.primaryHeader(roles));
+            }
             if(b.key!=null){
                 ShelfMemory m=shelfMemory.get(b.key);
                 if(m!=null&&m.selected!=null)for(Target t:b.items)if(sameDetail(t,m.selected))return t;
@@ -1440,17 +1653,40 @@ public final class TvControls {
         }
 
         private boolean detailNavigation(int key){
-            if(detailRoot==null||zone!=Zone.CONTENT||current==null||!inside(current.view,detailRoot))return false;
-            if(detailNeedsUp)return true;
+            if(navigationRoot==null||zone!=Zone.CONTENT||current==null||!inside(current.view,navigationRoot))return false;
+            if(detailEntryPending)return true;
             if(detailMotion!=null){if(detailKeys.size()<6)detailKeys.addLast(key);return true;}
             DetailBlock block=blockFor(current);
             boolean horizontal=key==KeyEvent.KEYCODE_DPAD_LEFT||key==KeyEvent.KEYCODE_DPAD_RIGHT;
+            if(block!=null && block.headerControls() && horizontal){
+                int i=block.items.indexOf(current);
+                if(i<0)for(int n=0;n<block.items.size();n++)if(sameDetail(block.items.get(n),current)){i=n;break;}
+                int next=DetailGeometry.adjacentHeader(i,block.items.size(),key==KeyEvent.KEYCODE_DPAD_RIGHT?1:-1);
+                if(next>=0){current=block.items.get(next);draw();}
+                return true;
+            }
+            if(detailRoot!=null && !horizontal && current.detailRole==DetailRole.ARTIST
+                    && key==KeyEvent.KEYCODE_DPAD_DOWN){
+                Target play=detailControl(DetailRole.PLAY);
+                if(play!=null){startDetailDestination(key,play);return true;}
+            }
+            if(detailRoot!=null && !horizontal && block!=null && block.headerControls()
+                    && key==KeyEvent.KEYCODE_DPAD_UP){
+                Target artist=detailControl(DetailRole.ARTIST);
+                if(artist==null)artist=detailControl(DetailRole.DESCRIPTION);
+                if(artist!=null){startDetailDestination(key,artist);return true;}
+            }
             if(horizontal && (block==null||!block.carousel())){
-                // Keep per-track overflow and Shuffle accessible with horizontal
-                // arrows; they do not participate in the vertical sequence.
+                // Track overflow or an optional genuinely clickable header
+                // description remains reachable, but captions never are.
+                if(detailRoot!=null && current.detailRole==DetailRole.ARTIST && key==KeyEvent.KEYCODE_DPAD_RIGHT){
+                    Target desc=detailControl(DetailRole.DESCRIPTION);
+                    if(desc!=null){startDetailDestination(KeyEvent.KEYCODE_DPAD_DOWN,desc);return true;}
+                }
                 Target next=null;int best=Integer.MAX_VALUE;boolean right=key==KeyEvent.KEYCODE_DPAD_RIGHT;
                 for(Target t:targets){
-                    if(t.zone!=Zone.CONTENT||!inside(t.view,detailRoot)||t.sameControl(current)
+                    if(t.zone!=Zone.CONTENT||!inside(t.view,navigationRoot)||t.sameControl(current)
+                            ||t.readOnly||!t.has(AccessibilityNodeInfo.ACTION_CLICK)||detailHeading(t)
                             ||Math.abs(t.rawBounds.centerY()-current.rawBounds.centerY())>dp(24))continue;
                     int delta=t.rawBounds.centerX()-current.rawBounds.centerX();
                     if((right?delta>0:delta<0)&&Math.abs(delta)<best){next=t;best=Math.abs(delta);}
@@ -1459,27 +1695,46 @@ public final class TvControls {
                 return true;
             }
             if(block==null && !horizontal){
-                // Re-enter the main row from its overflow button.
-                for(DetailBlock b:detailBlocks)for(Target t:b.items)if(t.rawBounds.contains(current.rawBounds)){
-                    current=t;block=b;break;
+                Target row=null;int distance=Integer.MAX_VALUE;
+                for(DetailBlock b:detailBlocks)for(Target t:b.items){
+                    int d=Math.abs(t.rawBounds.centerY()-current.rawBounds.centerY());
+                    if((t.rawBounds.contains(current.rawBounds)||d<=dp(20))&&d<distance){row=t;distance=d;}
                 }
+                if(row!=null){current=row;block=blockFor(row);}
             }
             DetailMotion m=new DetailMotion(key,current);
             if(horizontal&&block!=null){m.container=block.shelf;m.shelfKey=block.key;rememberShelf(current);}
-            else m.container=detailContainer(current,false);
+            else {m.container=detailContainer(current,false);if(block!=null&&block.carousel()){m.shelfKey=block.key;rememberShelf(current);}}
             m.estimatedAxis=horizontal?current.rawBounds.centerX():current.rawBounds.centerY();
+            if(!horizontal && detailRoot==null && key==KeyEvent.KEYCODE_DPAD_UP
+                    && block!=null && detailBlocks.indexOf(block)==0 && !canDetailScroll(m.container,false,-1)){
+                switchZone(hasSearchHeader()?Zone.SEARCH_HEADER:Zone.TOP);return true;
+            }
             detailMotion=m;seekDetail(m);return true;
+        }
+
+        private void startDetailDestination(int key,Target destination){
+            DetailMotion m=new DetailMotion(key,current);
+            m.destination=destination;m.container=detailContainer(destination,false);detailMotion=m;
+            current=destination;draw();
+            decor.postOnAnimation(()->decor.postDelayed(()->alignDetail(m),80L));
         }
 
         private Target findDetailNext(DetailMotion m){
             Target origin=stableDetail(m.origin);
             DetailBlock block=origin==null?null:blockFor(origin);
+            if(block==null && m.shelfKey!=null)for(DetailBlock b:detailBlocks)
+                if(m.shelfKey.equals(b.key)){block=b;break;}
             if(!m.horizontal()&&block!=null){
+                if(block.headerControls() && m.sign()<0){
+                    Target artist=detailControl(DetailRole.ARTIST);
+                    if(artist!=null)return artist;
+                }
                 int next=DetailGeometry.adjacent(detailBlocks.indexOf(block),detailBlocks.size(),m.sign());
                 if(next>=0)return shelfSelection(detailBlocks.get(next));
                 return null;
             }
-            if(m.horizontal()&&block!=null){
+            if(m.horizontal()&&block!=null&&origin!=null){
                 int i=0;while(i<block.items.size()&&!sameDetail(block.items.get(i),origin))i++;
                 int next=DetailGeometry.adjacent(i,block.items.size(),m.sign());
                 if(next>=0)return block.items.get(next);
@@ -1490,6 +1745,7 @@ public final class TvControls {
             Target best=null;int distance=Integer.MAX_VALUE;
             for(DetailBlock b:detailBlocks){
                 if(m.horizontal() && (m.shelfKey==null||!m.shelfKey.equals(b.key)))continue;
+                if(!m.horizontal() && m.shelfKey!=null && m.shelfKey.equals(b.key))continue;
                 List<Target> values=m.horizontal()?b.items:java.util.Collections.singletonList(shelfSelection(b));
                 for(Target t:values){
                     int axis=m.horizontal()?t.rawBounds.centerX():t.rawBounds.centerY();
@@ -1513,7 +1769,7 @@ public final class TvControls {
         }
 
         private void seekDetail(DetailMotion m){
-            if(detailMotion!=m||!active||zone!=Zone.CONTENT||detailRoot==null)return;
+            if(detailMotion!=m||!active||zone!=Zone.CONTENT||navigationRoot==null)return;
             Target next=findDetailNext(m);
             if(next!=null){
                 m.destination=next;current=next;rememberShelf(next);draw();
@@ -1526,15 +1782,37 @@ public final class TvControls {
                 finishDetail(m);return;
             }
             int size=m.horizontal()?m.origin.rawBounds.width():m.origin.rawBounds.height();
-            int step=m.sign()*Math.max(dp(18),Math.min(size/2,
-                    m.horizontal()?contentBounds.width()/4:contentBounds.height()/4));
+            int viewport=m.horizontal()?contentBounds.width():contentBounds.height();
+            // Reveal enough of the next shelf/complete-album link in one
+            // scroll; do not creep forward by half a track, then reverse.
+            int step=m.sign()*DetailGeometry.seekDistance(size,viewport,dp(48),m.attempts);
+            Target anchor=stableDetail(m.origin);
+            if(anchor==null && !detailTargets.isEmpty())anchor=detailTargets.get(0);
+            m.seekAnchor=anchor;
+            m.seekAnchorAxis=anchor==null?0:m.horizontal()?anchor.rawBounds.centerX():anchor.rawBounds.centerY();
+            m.requestedStep=step;
             if(!scrollDetailPixels(m.container,m.horizontal(),step)){finishDetail(m);return;}
-            m.estimatedAxis-=step;
-            afterDetailScroll(m,()->seekDetail(m));
+            afterDetailScroll(m,()->{
+                Target live=stableDetail(m.seekAnchor);
+                int actual=live==null?m.requestedStep:m.seekAnchorAxis-(m.horizontal()?live.rawBounds.centerX():live.rawBounds.centerY());
+                m.estimatedAxis-=actual;
+                // Lazy Compose can rebuild the same shelf with a different
+                // node ID. Refresh its native scroll action before the next seek.
+                Target liveOrigin=stableDetail(m.origin);
+                if(liveOrigin!=null){
+                    Target fresh=detailContainer(liveOrigin,m.horizontal());
+                    if(fresh!=null)m.container=fresh;
+                }else if(m.horizontal() && m.shelfKey!=null){
+                    for(DetailBlock b:detailBlocks)if(m.shelfKey.equals(b.key)&&b.shelf!=null){m.container=b.shelf;break;}
+                }else if(!m.horizontal()&&!detailTargets.isEmpty()){
+                    Target fresh=detailContainer(detailTargets.get(0),false);if(fresh!=null)m.container=fresh;
+                }
+                seekDetail(m);
+            });
         }
 
         private void alignDetail(DetailMotion m){
-            if(detailMotion!=m || !active || zone!=Zone.CONTENT || detailRoot==null)return;
+            if(detailMotion!=m || !active || zone!=Zone.CONTENT || navigationRoot==null)return;
             Target t=stableDetail(m.destination);
             if(t==null){finishDetail(m);return;}
             current=t;draw();
@@ -1549,13 +1827,21 @@ public final class TvControls {
             }else{
                 // Header controls keep the natural position, unless clipped.
                 int gap=libraryTileGap>0?libraryTileGap:dp(10);
-                boolean header=t.detailRole==DetailRole.ARTIST||t.detailRole==DetailRole.DESCRIPTION||t.detailRole==DetailRole.PLAY;
-                delta=DetailGeometry.verticalDelta(t.rawBounds,artworkViewport,gap,m.sign(),header);
+                boolean header=t.detailRole==DetailRole.ARTIST||t.detailRole==DetailRole.DESCRIPTION||DetailGeometry.isHeaderAction(t.detailRole);
+                DetailBlock block=blockFor(t);
+                // All cards in one shelf share the row's bottom alignment,
+                // including Featured On and mixed-height promotional artwork.
+                if(block!=null&&block.carousel()){
+                    Rect shelf=new Rect(t.rawBounds);shelf.top=block.top();shelf.bottom=block.bottom();
+                    delta=DetailGeometry.verticalDelta(shelf,artworkViewport,gap,m.sign(),false);
+                }else delta=DetailGeometry.verticalDelta(t.rawBounds,artworkViewport,gap,m.sign(),header);
             }
             int axis=m.horizontal()?t.rawBounds.left:t.rawBounds.bottom;
-            if(Math.abs(delta)<=2 || m.alignmentAttempts++>=4 || m.oldAxis==axis
-                    ||!canDetailScroll(container,m.horizontal(),delta>0?1:-1)){finishDetail(m);return;}
-            m.oldAxis=axis;m.container=container;
+            int sign=delta>0?1:-1;
+            if(Math.abs(delta)<=2 || m.alignmentAttempts++>=2 || m.oldAxis==axis
+                    || !DetailGeometry.sameDirection(m.lastDeltaSign,sign)
+                    ||!canDetailScroll(container,m.horizontal(),sign)){finishDetail(m);return;}
+            m.lastDeltaSign=sign;m.oldAxis=axis;m.container=container;
             if(container.provider!=null){
                 if(!scrollDetailPixels(container,m.horizontal(),delta)){finishDetail(m);return;}
             }else{
@@ -1658,7 +1944,12 @@ public final class TvControls {
                 return false;
             }
             if (key == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_DOWN) {
-                cancelDetailMotion();detailAwaiting=false;detailNeedsUp=false;
+                cancelDetailMotion();
+                if(detailRoot!=null && !detailAwaiting){
+                    detailBackRoot=detailRoot;detailBackDeadline=SystemClock.uptimeMillis()+2500L;
+                    decor.postInvalidateOnAnimation();
+                }
+                detailAwaiting=false;detailEntryPending=false;
                 cancelGridMotion();
                 cancelVertical();
                 if (active) scheduleRefresh();
@@ -1671,11 +1962,11 @@ public final class TvControls {
             final boolean page = key == KeyEvent.KEYCODE_PAGE_UP || key == KeyEvent.KEYCODE_PAGE_DOWN;
             if (!(vertical || horizontal || confirm || page)) return false;
             if(event.getAction()==KeyEvent.ACTION_DOWN && event.getRepeatCount()==0)updateDetailState();
-            if(detailAwaiting || detailNeedsUp){
+            if(detailAwaiting || detailEntryPending || pendingReturn!=null){
                 if(event.getAction()==KeyEvent.ACTION_DOWN){
                     interceptedKeys.add(key);
-                    if(!detailAwaiting&&key==KeyEvent.KEYCODE_DPAD_UP&&event.getRepeatCount()==0)firstDetailFocus();
-                    // The first Up is purely focus entry, not movement.
+                    // While the native page is mounting, never send a key to
+                    // the previous card or a partially composed header.
                     cancelVertical();
                     skipConfirm=true;
                 }else interceptedKeys.remove(key);
@@ -2400,6 +2691,18 @@ public final class TvControls {
             libraryCategories.clear();detailText.clear();
             gridRoot = expandedHeader == null && detailRoot==null ? findGridRoot() : null;
             if(detailRoot!=null)libraryGrid=false;
+            navigationRoot=detailRoot;
+            if(navigationRoot==null && gridRoot==null && genreList==null && recentList==null
+                    && visibleBounds(tabHost)!=null && ("HOME".equals(section)||"NEW".equals(section)
+                    ||"RADIO".equals(section)||"LIBRARY".equals(section)||"SEARCH".equals(section)))
+                navigationRoot=tabHost;
+            if(navigationRoot==tabHost && expandedHeader!=null){
+                View body=tabHost.findViewById(SEARCH_BODY);
+                if(visibleBounds(body)!=null)navigationRoot=body;
+            }
+            String newScope=detailRoot!=null?"detail:"+System.identityHashCode(detailRoot):"section:"+section+":"+(expandedHeader==null?"main":"results");
+            if(!newScope.equals(navigationScope))cancelDetailMotion();
+            navigationScope=newScope;
             collect(decor, true);
             syncTopActions(targets,true);
             classifyZones();
@@ -2436,14 +2739,19 @@ public final class TvControls {
             if (categoryJump && zone==Zone.CONTENT && jumpingCategory!=null) {
                 for(Target t:libraryCategories)if(t.sameControl(jumpingCategory)){retained=t;break;}
             }
-            if(detailRoot!=null&&zone==Zone.CONTENT){
+            if(navigationRoot!=null&&zone==Zone.CONTENT){
                 Target exact=stableDetail(detailMotion!=null
                         ?(detailMotion.destination==null?detailMotion.origin:detailMotion.destination):current);
                 if(exact!=null)retained=exact;
                 else if(detailMotion!=null)retained=current;
-                if(retained==null&&allowDefault&&!detailBlocks.isEmpty())retained=shelfSelection(detailBlocks.get(0));
+                else if(current!=null&&retained!=null&&!sameDetail(current,retained))retained=null;
+                if(retained!=null && (retained.readOnly || detailHeading(retained)))retained=null;
+                if(retained==null&&allowDefault&&!detailBlocks.isEmpty()){
+                    retained=detailRoot!=null?detailControl(DetailRole.PLAY):null;
+                    if(retained==null)retained=shelfSelection(detailBlocks.get(0));
+                }
             }
-            if(detailAwaiting||detailNeedsUp){current=null;active=false;draw();return false;}
+            if(detailAwaiting||detailEntryPending||pendingReturn!=null){current=null;active=false;draw();return false;}
             if (retained==null && allowDefault && zone==Zone.TOP)retained=activeTabTarget();
             if (retained == null && allowDefault) retained = firstInZone(zone, current, null);
             if (retained == null && allowDefault && zone != Zone.CONTENT) {
@@ -2513,7 +2821,7 @@ public final class TvControls {
                 // Tiles beneath the floating mini-player may be partly exposed.
                 // Retain their real geometry for the grid selection even if they're
                 // not directly focusable within the bounded content area yet.
-                if(detailRoot!=null && item.zone==Zone.CONTENT && inside(item.view,detailRoot))rawDetail.add(item);
+                if(navigationRoot!=null && item.zone==Zone.CONTENT && inside(item.view,navigationRoot))rawDetail.add(item);
                 if (isGridTile(item)) gridTiles.add(item);
                 if (libraryGrid && gridRoot != null && inside(item.view,gridRoot)
                         && item.zone==Zone.CONTENT && !isGridTile(item)
@@ -2531,6 +2839,9 @@ public final class TvControls {
                 else if (item.zone == Zone.CONTENT && item.bounds.height() < dp(12)) iterator.remove();
             }
             if(detailRoot!=null)buildDetailBlocks(rawDetail);
+            else if(navigationRoot!=null)buildMainShelfBlocks(rawDetail);
+            else{detailBlocks.clear();detailTargets.clear();}
+            if(navigationRoot!=null)targets.removeIf(t->t.zone==Zone.CONTENT&&inside(t.view,navigationRoot)&&detailHeading(t));
         }
 
         private static boolean compactPlayerCandidate(Rect screen, Rect bounds) {
@@ -2558,7 +2869,8 @@ public final class TvControls {
             Target best = null;
             double bestScore = Double.POSITIVE_INFINITY;
             for (Target item : targets) {
-                if (item.zone != destination) continue;
+                if (item.zone != destination || destination==Zone.CONTENT && navigationRoot!=null
+                        && inside(item.view,navigationRoot) && detailHeading(item)) continue;
                 if (previous != null && item.sameControl(previous)) return item;
                 double score;
                 if (origin != null && destination != Zone.CONTENT) {
@@ -2588,19 +2900,19 @@ public final class TvControls {
 
             if (ComposeNodes.isHost(view)) {
                 ComposeNodes.collect(view, screen, targets, scrollers, gridRoot != null && inside(view, gridRoot),
-                        inside(view,detailRoot)?detailText:null);
+                        inside(view,navigationRoot)?detailText:null);
             } else {
                 boolean scrollable = view.canScrollVertically(1) || view.canScrollVertically(-1)
                         || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1);
-                if (!root && scrollable) scrollers.add(new Target(view, null, 0, bounds, null));
-                if (!root && (!scrollable || view == edit) && view.isEnabled() && (view.isClickable() || view == edit)
+                if (!root && (scrollable || inside(view,navigationRoot)&&nativeHorizontalShelf(view))) scrollers.add(new Target(view, null, 0, bounds, null));
+                if (!root && (!scrollable || view == edit) && !(inside(view,navigationRoot)&&nativeHorizontalShelf(view)) && view.isEnabled() && (view.isClickable() || view == edit)
                         && bounds.height() < screen.height() * .83f) {
                     Target item = new Target(view, null, 0, bounds, null);
                     view.getLocationOnScreen(location);
                     item.rawBounds.set(location[0], location[1],
                             location[0] + view.getWidth(), location[1] + view.getHeight());
                     addTarget(targets, item);
-                } else if(inside(view,detailRoot) && view instanceof android.widget.TextView
+                } else if(inside(view,navigationRoot) && view instanceof android.widget.TextView
                         && !view.isClickable() && view.isEnabled()) {
                     CharSequence label=((android.widget.TextView)view).getText();
                     if(label!=null&&label.length()>0&&label.length()<=120){
@@ -2691,7 +3003,7 @@ public final class TvControls {
             }
             // Keep the actual ring geometry, then clip the drawing itself. This
             // avoids an artificial edge when the card passes under a fixed bar.
-            Rect local = new Rect(isGridTile(current) || isRecentRow(current) || detailRoot!=null&&inside(current.view,detailRoot)&&zone==Zone.CONTENT ? current.rawBounds : current.bounds);
+            Rect local = new Rect(isGridTile(current) || isRecentRow(current) || navigationRoot!=null&&inside(current.view,navigationRoot)&&zone==Zone.CONTENT ? current.rawBounds : current.bounds);
             Rect clip = zone == Zone.CONTENT ? new Rect(contentBounds) : new Rect(screen);
             if (zone == Zone.CONTENT && inside(current.view,genreList) && genreClipTop > 0)
                 clip.top = Math.max(clip.top,genreClipTop);
@@ -2708,7 +3020,7 @@ public final class TvControls {
         }
 
         void hide() {
-            cancelDetailMotion();detailAwaiting=false;detailNeedsUp=false;
+            cancelDetailMotion();detailAwaiting=false;detailEntryPending=false;pendingReturn=null;detailBackRoot=null;
             cancelGridMotion();
             cancelVertical();
             active = false;
@@ -2831,6 +3143,33 @@ public final class TvControls {
     }
 
     static final class DetailGeometry {
+        static boolean isHeaderAction(DetailRole role){
+            return role==DetailRole.PLAY||role==DetailRole.SHUFFLE||role==DetailRole.DOWNLOAD;
+        }
+        static int adjacentHeader(int index,int size,int direction){return adjacent(index,size,direction);}
+        static int primaryHeader(List<DetailRole> roles){
+            int play=roles.indexOf(DetailRole.PLAY);
+            return play<0?0:play;
+        }
+        static boolean sameDirection(int previous,int next){return previous==0||previous==next;}
+        static int seekDistance(int itemSize,int viewport,int minimum,int attempt){
+            int limit=Math.max(minimum,viewport/3);
+            int desired=attempt<=1?Math.max(minimum,itemSize+minimum/2):Math.max(itemSize,viewport/4);
+            return Math.max(1,Math.min(limit,desired));
+        }
+        static boolean isCompleteAlbum(String label){
+            String value=label.trim().toLowerCase(java.util.Locale.ROOT);
+            return value.equals("show complete album")||value.equals("show full album")
+                    ||value.equals("view full album")||value.equals("vollständiges album anzeigen");
+        }
+        static boolean isShelfHeading(String label){
+            String value=label.trim().toLowerCase(java.util.Locale.ROOT);
+            return value.startsWith("more by ")||value.startsWith("more from ")||value.startsWith("you might also like")
+                    ||value.startsWith("featured on")||value.startsWith("featured in")
+                    ||value.startsWith("mehr von ")||value.startsWith("das könnte dir")||value.startsWith("das gefällt dir")
+                    ||value.startsWith("ähnliche ")||value.startsWith("weitere von ")||value.startsWith("enthalten in")
+                    ||value.startsWith("zu hören auf")||value.startsWith("vorgestellt in")||value.startsWith("zu finden auf");
+        }
         static int adjacent(int index,int size,int direction){
             int next=index+direction;
             return index>=0&&index<size&&next>=0&&next<size?next:-1;
