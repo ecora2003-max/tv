@@ -2,6 +2,24 @@
 
 Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.android.music`) für den Philips 55OLED708/12 mit Google TV an. Ziel sind Dolby Atmos, Querformat und Bedienung ausschließlich mit der Fernbedienung. Die APK wird lokal aus dem Originalpaket gebaut. Das öffentliche Repository enthält die eigenen Änderungen und die Übergabe, keine Apple-APK, Kontodaten oder Signaturschlüssel.
 
+## Teststand vom 29. November 2026
+
+Die Test-APK `Apple-Music-7.0.0-Atmos-Philips-55OLED708-Search-Zones-TEST-armv7.apk` basiert auf DPad-Zones. Das globale Layout und der Audiopfad wurden nicht verändert; gegenüber der Basis unterscheiden sich nur `classes8.dex` und `classes9.dex` (abgesehen von der Signatur).
+
+- Der Fokusbereich des scrollbaren Inhalts liegt zwischen der gemessenen oberen Leiste und dem Miniplayer. Kurze Pfeiltasten verlassen ihn nicht. Langes ↑/↓ wählt die entsprechende Leiste. 
+- In der erweiterten Suche beginnt das Suchfeld unter der oberen Leiste. Kurzes ↓ von der oberen Leiste erreicht das Suchfeld, ein weiteres ↓ die Treffer oder den Verlauf. Kurzes ↑ im Verlauf bleibt im Inhaltsbereich.
+- Die Genre-Suche löst zuerst den vorhandenen Klick zur erweiterten Suche aus. Erst das dort sichtbare und fertig platzierte Eingabefeld wird fokussiert und öffnet die Tastatur. Die IME-Aktion ruft die native Suche auf; nach dem Schließen der Tastatur wird der Fokus auf das Suchfeld zurückgesetzt.
+- Das Mediathek-Überlaufmenü wird für die Fernbedienung um einen vorgeschalteten Dialog mit **Aktualisieren** und **Weitere Optionen** (ursprüngliches Menü) ergänzt. Derselbe vorhandene Aktualisierungsaufruf bleibt erhalten. `tools/DisableLibraryPullRefresh.py` ersetzt ausschließlich den Pull-to-Refresh-Modifier im fest gebundenen DEX der Basisversion.
+
+Java-Kompilierung, DEX-Erstellung, bestehender statischer Fokuszonentest, ZIP-Ausrichtung und APK-Signaturprüfung waren erfolgreich. Ein tatsächlicher Geräte-/IME-Test steht aus; insbesondere müssen Menüerkennung, native Refresh-Aktion, Scrollgrenzen und Suchablauf geprüft werden.
+
+**Nicht über die bisherige APK installierbar:** Der bisherige private Signaturschlüssel war nicht verfügbar. Diese Test-APK hat deshalb eine neue Testsignatur; eine Deinstallation der bestehenden App kann deren lokale Anmeldung und Einstellungen löschen. Der bisherige Schlüssel ist für ein reguläres Update erforderlich.
+
+```text
+SHA-256 APK: 6fb3f9257991406c76c75279f1211e65731f6f64f4b75f312fe643dfcd5bada6
+SHA-256 Testsignatur: 8fa6be18716d895b542c9651efafae63d7e371601abd45364696d16e9090fb79
+```
+
 ## Stand am 24. November 2026
 
 | Stand | Ergebnis |
