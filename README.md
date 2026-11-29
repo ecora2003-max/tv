@@ -2,6 +2,13 @@
 
 Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.android.music`) für den Philips 55OLED708/12 mit Google TV an. Ziel sind Dolby Atmos, Querformat und Bedienung ausschließlich mit der Fernbedienung. Die APK wird lokal aus dem Originalpaket gebaut. Das öffentliche Repository enthält die eigenen Änderungen und die Übergabe, keine Apple-APK, Kontodaten oder Signaturschlüssel.
 
+## Nachtrag: kachelspezifische TV-Navigation und Signatursicherung (29.11.2026)
+
+- Genres und die Mediathek verwenden eine separate vertikale Kachelnavigation. Kurze ↑/↓ wechseln zur nächsten Reihe in derselben bzw. nächstgelegenen Spalte. Der Scrollabstand wird in Pixeln bis zur **Oberkante auf der horizontalen Bildschirmmitte** berechnet. Bei noch nicht sichtbaren Lazy-Grid-Reihen werden kleine Scrollschritte verwendet; nach dem Layout wird die Position nachgemessen und korrigiert. An physikalischen Scrollgrenzen wird die Bewegung begrenzt. Lange ↑/↓ verlassen weiterhin den Inhaltsbereich.
+- Native Views werden mit `scrollBy`, Compose-Grids über die im Originalbuild 1614 verifizierte `ScrollBy`-Semantik angesteuert. Der statische Fokuszonentest und `GridNavigationTest` bestanden. Die tatsächliche TV-Bedienung ist noch zu testen. Die APK ist gebaut und ausgerichtet; die bisherige Signatur muss nach Entsperren des gelieferten Keystores überprüft werden.
+- Der Nutzer stellte `emulator-test.jks` bereit. Das öffentliche Repository enthält **nur** dessen zusätzlich AES-256-GCM-verschlüsseltes Backup [signing/emulator-test.jks.aes256gcm.json](signing/emulator-test.jks.aes256gcm.json). Die Entschlüsselungsdatei `Apple-Music-TV-signing-backup-recovery.key` wurde getrennt privat gesichert; sie und das ursprüngliche Keystore-Passwort dürfen **niemals** in Git eingecheckt werden.
+- Wiederherstellung (Python mit `cryptography`): `python tools/RestoreSigningKey.py signing/emulator-test.jks.aes256gcm.json /privater/pfad/Apple-Music-TV-signing-backup-recovery.key /privater/pfad/emulator-test.jks`. Der Wiederherstellungstest entsprach bytegenau dem vom Nutzer bereitgestellten Keystore. Dessen interner Signaturschlüssel ist noch passwortgeschützt.
+
 ## Teststand vom 29. November 2026
 
 Die Test-APK `Apple-Music-7.0.0-Atmos-Philips-55OLED708-Search-Zones-TEST-armv7.apk` basiert auf DPad-Zones. Das globale Layout und der Audiopfad wurden nicht verändert; gegenüber der Basis unterscheiden sich nur `classes8.dex` und `classes9.dex` (abgesehen von der Signatur).
