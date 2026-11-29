@@ -2,6 +2,16 @@ package tv.local.applemusic;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.Context;
+import android.view.Gravity;
+import android.view.ViewParent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.Toast;
 import android.content.pm.ActivityInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -53,7 +63,7 @@ public final class TvControls {
         if (activity.getRequestedOrientation() != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
             activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
-        Focus focus = new Focus((ViewGroup) window.getDecorView());
+        Focus focus = new Focus(activity, (ViewGroup) window.getDecorView());
         window.setCallback((Window.Callback) Proxy.newProxyInstance(
                 TvControls.class.getClassLoader(), new Class<?>[] {Window.Callback.class},
                 new RemoteCallback(delegate, focus)));
@@ -90,11 +100,47 @@ public final class TvControls {
         }
     }
 
-    private enum Zone { CONTENT, TOP, PLAYER }
+    private enum Zone { CONTENT, SEARCH_HEADER, TOP, PLAYER }
+    // IDs from the pinned 7.0.0 build, not coordinates or translated labels.
+    private static final int TOP_NAV = 0x7f0a0b08, TAB_HOST = 0x7f0a0a9d,
+            APP_BAR = 0x7f0a03f4, LANDING_SEARCH = 0x7f0a03f5,
+            SEARCH_BAR = 0x7f0a0972, SEARCH_EDIT = 0x7f0a098a,
+            SEARCH_VIEW = 0x7f0a0998, SEARCH_BODY = 0x7f0a03fe,
+            SEARCH_DUMMY = 0x7f0a032b, MINI_PLAYER = 0x7f0a078c,
+            MINI_PLAYER_CONTENT = 0x7f0a0790, MORE_OPTIONS = 0x7f1406fa;
+
+    private static boolean inside(View view, View ancestor) {
+        if (ancestor == null) return false;
+        for (View v = view; v != null;) {
+            if (v == ancestor) return true;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
+
+    private static Rect visibleBounds(View view) {
+        Rect r = new Rect();
+        if (view == null || !view.isShown() || !view.getGlobalVisibleRect(r)) return null;
+        int[] screen = new int[2], window = new int[2];
+        view.getLocationOnScreen(screen);
+        view.getLocationInWindow(window);
+        r.offset(screen[0] - window[0], screen[1] - window[1]);
+        return r;
+    }
 
     private static final class Focus {
         private static final long SCROLL_COOLDOWN_MS = 260;
+        private final Activity activity;
         private final ViewGroup decor;
+        private final Rect contentBounds = new Rect();
+        private View topNav, player, tabHost, appBar, expandedHeader, landingHeader;
+        private EditText edit;
+        private View marginHeader;
+        private int originalMargin, extraMargin;
+        private boolean imeWasVisible, pendingSearch, restoreSearchFocus;
+        private long searchDeadline;
+        private PopupWindow overflowPopup;
         private final FocusRing ring;
         private final Rect screen = new Rect();
         private final int[] location = new int[2];
@@ -113,7 +159,8 @@ public final class TvControls {
         private boolean skipConfirm;
         private long lastScroll;
 
-        Focus(ViewGroup decor) {
+        Focus(Activity activity, ViewGroup decor) {
+            this.activity = activity;
             this.decor = decor;
             this.ring = new FocusRing(decor.getResources().getDisplayMetrics().density);
             this.refreshAfterAction = () -> {
@@ -125,10 +172,289 @@ public final class TvControls {
                 verticalWasLong = true;
                 switchZone(pendingVerticalKey == KeyEvent.KEYCODE_DPAD_UP ? Zone.TOP : Zone.PLAYER);
             };
+            decor.getViewTreeObserver().addOnPreDrawListener(() -> {
+                updateSearch();
+                return true;
+            });
+        }
+
+        private boolean imeVisible() {
+            WindowInsets insets = decor.getRootWindowInsets();
+            return insets != null && insets.isVisible(WindowInsets.Type.ime());
+        }
+
+        private int dp(float n) {
+            return Math.round(n * decor.getResources().getDisplayMetrics().density);
+        }
+
+        private void updateSearch() {
+            tabHost = decor.findViewById(TAB_HOST);
+            topNav = decor.findViewById(TOP_NAV);
+            appBar = decor.findViewById(APP_BAR);
+            player = decor.findViewById(MINI_PLAYER);
+            if (visibleBounds(player) == null) player = decor.findViewById(MINI_PLAYER_CONTENT);
+            View root = tabHost != null ? tabHost : decor;
+            landingHeader = root.findViewById(LANDING_SEARCH);
+            if (landingHeader == null) landingHeader = decor.findViewById(LANDING_SEARCH);
+            View header = root.findViewById(SEARCH_BAR);
+            // Only the expanded search fragment has a separate body directly after its header.
+            if (header == null || !header.isShown() || !(header.getParent() instanceof ViewGroup)
+                    || ((ViewGroup) header.getParent()).findViewById(SEARCH_BODY) == null
+                    || inside(header, landingHeader)) header = null;
+            if (header != marginHeader) {
+                if (marginHeader != null && marginHeader.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams old = (ViewGroup.MarginLayoutParams) marginHeader.getLayoutParams();
+                    old.topMargin = originalMargin;
+                    marginHeader.setLayoutParams(old);
+                }
+                marginHeader = header;
+                extraMargin = 0;
+                if (header != null && header.getLayoutParams() instanceof ViewGroup.MarginLayoutParams)
+                    originalMargin = ((ViewGroup.MarginLayoutParams) header.getLayoutParams()).topMargin;
+            }
+            expandedHeader = header;
+            if (header != null && header.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                Rect nav = visibleBounds(topNav);
+                View parent = (View) header.getParent();
+                int[] xy = new int[2];
+                parent.getLocationOnScreen(xy);
+                int naturalTop = xy[1] + parent.getPaddingTop() + originalMargin;
+                int offset = nav == null ? 0 : Math.max(0, nav.bottom + dp(4) - naturalTop);
+                if (offset != extraMargin) {
+                    extraMargin = offset;
+                    ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) header.getLayoutParams();
+                    lp.topMargin = originalMargin + offset;
+                    header.setLayoutParams(lp);
+                }
+            }
+            if (landingHeader != null && landingHeader.isShown()) {
+                View landingEdit = landingHeader.findViewById(SEARCH_EDIT);
+                if (landingEdit instanceof EditText) ((EditText) landingEdit).setShowSoftInputOnFocus(false);
+            }
+            EditText field = header == null ? null : header.findViewById(SEARCH_EDIT);
+            if (field != edit) {
+                edit = field;
+                if (edit != null) {
+                    edit.setFocusable(true);
+                    edit.setFocusableInTouchMode(true);
+                    edit.setShowSoftInputOnFocus(true);
+                    edit.setImeOptions((edit.getImeOptions() & ~EditorInfo.IME_MASK_ACTION) | EditorInfo.IME_ACTION_SEARCH);
+                    edit.setOnEditorActionListener((v, action, key) -> {
+                        if (action != EditorInfo.IME_ACTION_SEARCH && action != EditorInfo.IME_ACTION_DONE
+                                && action != EditorInfo.IME_ACTION_GO && action != EditorInfo.IME_ACTION_UNSPECIFIED
+                                && !(key != null && key.getKeyCode() == KeyEvent.KEYCODE_ENTER)) return false;
+                        if (key != null && key.getAction() != KeyEvent.ACTION_DOWN) return true;
+                        submitSearch();
+                        return true;
+                    });
+                }
+            }
+            boolean ime = imeVisible();
+            if (ime && !imeWasVisible) {
+                if (edit != null) restoreSearchFocus = true;
+                cancelVertical();
+                active = false;
+                draw();
+            } else if (!ime && imeWasVisible && restoreSearchFocus) {
+                restoreSearchFocus = false;
+                if (edit != null && edit.isShown()) {
+                    active = true;
+                    zone = Zone.SEARCH_HEADER;
+                    current = null;
+                    refresh(true);
+                    focusEditTarget();
+                }
+            }
+            imeWasVisible = ime;
+            if (pendingSearch && SystemClock.uptimeMillis() > searchDeadline) pendingSearch = false;
+            Rect fieldBounds = visibleBounds(edit);
+            Rect navBounds = visibleBounds(topNav);
+            if (pendingSearch && fieldBounds != null && (navBounds == null || fieldBounds.top >= navBounds.bottom)
+                    && !edit.isLayoutRequested()) {
+                pendingSearch = false;
+                if (!ime) openSearchEditor();
+            }
+        }
+
+        private void focusEditTarget() {
+            for (Target target : targets) {
+                if (target.view == edit && target.zone == Zone.SEARCH_HEADER) {
+                    current = target;
+                    draw();
+                    break;
+                }
+            }
+        }
+
+        private InputMethodManager keyboard() {
+            return (InputMethodManager) decor.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        }
+
+        private void openSearchEditor() {
+            EditText field = edit;
+            if (field == null || !field.isShown()) return;
+            field.requestFocus();
+            restoreSearchFocus = true;
+            active = false;
+            draw();
+            field.post(() -> {
+                if (field == edit && field.isShown() && field.hasFocus()) keyboard().showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
+            });
+        }
+
+        private void submitSearch() {
+            if (edit == null) return;
+            View search = expandedHeader.findViewById(SEARCH_VIEW);
+            try {
+                if (search != null && edit.getText().toString().trim().length() > 0) {
+                    // Native SearchView submission; preserves results, history and validation.
+                    Method submit = search.getClass().getMethod("r");
+                    submit.invoke(search);
+                }
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                android.util.Log.e("AppleMusicTvFocus", "Native search submission failed", ex);
+                Toast.makeText(activity, "Suche konnte nicht gestartet werden", Toast.LENGTH_SHORT).show();
+            }
+            keyboard().hideSoftInputFromWindow(edit.getWindowToken(), 0);
+            restoreSearchFocus = true;
+            if (!imeVisible()) {
+                active = true;
+                zone = Zone.SEARCH_HEADER;
+                current = null;
+                refresh(true);
+                focusEditTarget();
+            }
+        }
+
+        private void activateCurrent() {
+            Target selected = current;
+            if (selected == null) return;
+            if (edit != null && selected.view == edit) {
+                openSearchEditor();
+                return;
+            }
+            if (expandedHeader == null && (inside(selected.view, landingHeader)
+                    || selected.view.getId() == SEARCH_DUMMY)) {
+                // Let the native click navigate first; do not open the landing field.
+                pendingSearch = true;
+                searchDeadline = SystemClock.uptimeMillis() + 3500;
+                View dummy = landingHeader == null ? null : landingHeader.findViewById(SEARCH_DUMMY);
+                if (dummy != null && dummy.isShown() && dummy.isClickable() && dummy.performClick()) return;
+            }
+            if (selected.zone == Zone.TOP && isOverflow(selected)) {
+                Object fragment = findLibrary();
+                if (fragment != null) {
+                    showLibraryMenu(selected, fragment);
+                    return;
+                }
+            }
+            selected.activate(AccessibilityNodeInfo.ACTION_CLICK);
+        }
+
+        private boolean isOverflow(Target target) {
+            if (target.provider == null) {
+                try {
+                    String name = target.view.getResources().getResourceEntryName(target.view.getId());
+                    if ("action_overflow".equals(name) || "more_options".equals(name)) return true;
+                } catch (RuntimeException ignored) {}
+            }
+            CharSequence label = target.label;
+            String more = activity.getString(MORE_OPTIONS);
+            if (label != null && more.equalsIgnoreCase(label.toString().trim())) return true;
+            // The original library overflow is the rightmost compact top action.
+            if (label == null && target.bounds.centerX() >= screen.left + screen.width() * .90f
+                    && target.bounds.width() <= dp(80) && target.bounds.height() <= dp(80)) {
+                for (Target other : targets) {
+                    if (other.zone == Zone.TOP && other.bounds.centerX() > target.bounds.centerX()) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private Object findLibrary() {
+            try {
+                Object manager = activity.getClass().getMethod("M").invoke(activity);
+                return findLibrary(manager, 0);
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                android.util.Log.d("AppleMusicTvFocus", "Library not available", ex);
+                return null;
+            }
+        }
+
+        private Object findLibrary(Object manager, int depth) throws ReflectiveOperationException {
+            if (manager == null || depth > 10) return null;
+            Field field = null;
+            for (Class<?> c = manager.getClass(); c != null && field == null; c = c.getSuperclass()) {
+                try { field = c.getDeclaredField("c"); } catch (NoSuchFieldException ignored) {}
+            }
+            if (field == null) return null;
+            field.setAccessible(true);
+            Object store = field.get(manager);
+            if (store == null) return null;
+            Method added = store.getClass().getMethod("f");
+            Object result = added.invoke(store);
+            if (!(result instanceof List)) return null;
+            for (Object fragment : (List<?>) result) {
+                if (fragment == null) continue;
+                Class<?> cls = fragment.getClass();
+                Object view = cls.getMethod("getView").invoke(fragment);
+                if (!(view instanceof View) || !((View) view).isShown()
+                        || Boolean.TRUE.equals(cls.getMethod("isHidden").invoke(fragment))) continue;
+                if (cls.getName().equals("com.apple.android.music.library3.LibraryComposeContentFragment"))
+                    return fragment;
+                Object child = findLibrary(cls.getMethod("getChildFragmentManager").invoke(fragment), depth + 1);
+                if (child != null) return child;
+            }
+            return null;
+        }
+
+        private void reloadLibrary(Object fragment) {
+            try {
+                Object action = Class.forName("N5.A").getConstructor(Object.class, int.class).newInstance(fragment, 2);
+                action.getClass().getMethod("invoke").invoke(action);
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                android.util.Log.e("AppleMusicTvFocus", "Library refresh failed", ex);
+                Toast.makeText(activity, "Mediathek konnte nicht aktualisiert werden", Toast.LENGTH_SHORT).show();
+            }
+            scheduleRefresh();
+        }
+
+        private void showLibraryMenu(Target original, Object fragment) {
+            LinearLayout menu = new LinearLayout(activity);
+            menu.setOrientation(LinearLayout.VERTICAL);
+            menu.setPadding(dp(8), dp(8), dp(8), dp(8));
+            menu.setBackgroundColor(0xff22262d);
+            Button refresh = new Button(activity);
+            refresh.setText("Aktualisieren");
+            Button more = new Button(activity);
+            more.setText("Weitere Optionen");
+            menu.addView(refresh);
+            menu.addView(more);
+            PopupWindow popup = new PopupWindow(menu, dp(250), ViewGroup.LayoutParams.WRAP_CONTENT, true);
+            popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff22262d));
+            popup.setOutsideTouchable(true);
+            popup.setElevation(dp(8));
+            overflowPopup = popup;
+            popup.setOnDismissListener(() -> { overflowPopup = null; scheduleRefresh(); });
+            refresh.setOnClickListener(v -> { popup.dismiss(); reloadLibrary(fragment); });
+            more.setOnClickListener(v -> { popup.dismiss(); original.activate(AccessibilityNodeInfo.ACTION_CLICK); });
+            popup.showAtLocation(decor, Gravity.TOP | Gravity.RIGHT,
+                    Math.max(dp(8), screen.right - original.bounds.right),
+                    Math.max(dp(8), original.bounds.bottom - screen.top + dp(4)));
+            refresh.requestFocus();
         }
 
         boolean onKey(KeyEvent event) {
             final int key = event.getKeyCode();
+            if (overflowPopup != null && overflowPopup.isShowing()) return false;
+            if (imeVisible()) {
+                interceptedKeys.remove(key);
+                cancelVertical();
+                active = false;
+                draw();
+                return false;
+            }
             if (key == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_DOWN) {
                 cancelVertical();
                 if (active) scheduleRefresh();
@@ -151,17 +477,12 @@ public final class TvControls {
                     cancelVertical();
                     if (move) shortVertical(key);
                 } else if (confirm && !skipConfirm && !event.isCanceled() && refresh(false)) {
-                    current.activate(AccessibilityNodeInfo.ACTION_CLICK);
+                    activateCurrent();
                     scheduleRefresh();
                 }
                 return true;
             }
             if (event.getAction() != KeyEvent.ACTION_DOWN || decor.getWidth() == 0 || decor.getHeight() == 0) return false;
-            WindowInsets insets = decor.getRootWindowInsets();
-            if (insets != null && insets.isVisible(WindowInsets.Type.ime())) {
-                hide();
-                return false;
-            }
             if (vertical && interceptedKeys.contains(key) && event.getRepeatCount() > 0) return true;
 
             boolean hadFocus = current != null && active;
@@ -205,8 +526,12 @@ public final class TvControls {
 
         private void shortVertical(int key) {
             if (!refresh(true)) return;
-            if ((zone == Zone.TOP && key == KeyEvent.KEYCODE_DPAD_DOWN)
-                    || (zone == Zone.PLAYER && key == KeyEvent.KEYCODE_DPAD_UP)) {
+            if (zone == Zone.TOP && key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                switchZone(expandedHeader != null ? Zone.SEARCH_HEADER : Zone.CONTENT);
+                return;
+            }
+            if ((zone == Zone.PLAYER && key == KeyEvent.KEYCODE_DPAD_UP)
+                    || (zone == Zone.SEARCH_HEADER && key == KeyEvent.KEYCODE_DPAD_DOWN)) {
                 switchZone(Zone.CONTENT);
                 return;
             }
@@ -227,6 +552,11 @@ public final class TvControls {
             if (!refresh(true) || destination == zone) return;
             Target previous = remembered.get(destination);
             Target selected = firstInZone(destination, previous, current);
+            if (destination == Zone.SEARCH_HEADER && edit != null) {
+                for (Target item : targets) {
+                    if (item.view == edit) { selected = item; break; }
+                }
+            }
             if (selected == null) return;
             remembered.put(zone, current);
             zone = destination;
@@ -285,7 +615,30 @@ public final class TvControls {
                 }
             }
             final Integer playerBaseline = votes >= 2 ? row.bounds.centerY() : null;
-            for (Target item : targets) item.zone = zoneFor(screen, item.bounds, playerBaseline);
+            Rect nav = visibleBounds(topNav), bottom = visibleBounds(player);
+            contentBounds.set(screen);
+            if (nav != null) contentBounds.top = Math.max(screen.top, nav.bottom + dp(2));
+            if (bottom != null && bottom.top > screen.centerY())
+                contentBounds.bottom = Math.min(screen.bottom, bottom.top - dp(2));
+            else if (playerBaseline != null) contentBounds.bottom = Math.min(screen.bottom,
+                    playerBaseline - Math.round(screen.height() * .06f));
+            Rect headerBounds = visibleBounds(expandedHeader);
+            if (headerBounds != null) contentBounds.top = Math.max(contentBounds.top, headerBounds.bottom + dp(2));
+            java.util.Iterator<Target> iterator = targets.iterator();
+            while (iterator.hasNext()) {
+                Target item = iterator.next();
+                if (inside(item.view, expandedHeader)) item.zone = Zone.SEARCH_HEADER;
+                else if (inside(item.view, topNav) || (inside(item.view, appBar)
+                        && item.bounds.centerY() < (nav != null ? nav.bottom + dp(12) : screen.top + screen.height() * .135f)))
+                    item.zone = Zone.TOP;
+                else if (bottom != null && inside(item.view, player)
+                        && item.bounds.centerY() >= bottom.top) item.zone = Zone.PLAYER;
+                else if (inside(item.view, tabHost) || inside(item.view, landingHeader)) item.zone = Zone.CONTENT;
+                else item.zone = zoneFor(screen, item.bounds, playerBaseline);
+                // Clip the input/focus region, not the app's global layout.
+                if (item.zone == Zone.CONTENT && !item.bounds.intersect(contentBounds)) iterator.remove();
+                else if (item.zone == Zone.CONTENT && item.bounds.height() < dp(12)) iterator.remove();
+            }
         }
 
         private static boolean compactPlayerCandidate(Rect screen, Rect bounds) {
@@ -347,7 +700,7 @@ public final class TvControls {
                 boolean scrollable = view.canScrollVertically(1) || view.canScrollVertically(-1)
                         || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1);
                 if (!root && scrollable) scrollers.add(new Target(view, null, 0, bounds, null));
-                if (!root && !scrollable && view.isEnabled() && view.isClickable()
+                if (!root && (!scrollable || view == edit) && view.isEnabled() && (view.isClickable() || view == edit)
                         && bounds.height() < screen.height() * .83f) {
                     addTarget(targets, new Target(view, null, 0, bounds, null));
                 }
@@ -450,7 +803,12 @@ public final class TvControls {
     private static void addTarget(List<Target> targets, Target value) {
         if (value.bounds.width() < 12 || value.bounds.height() < 12) return;
         for (Target target : targets) {
-            if (target.bounds.equals(value.bounds)) return;
+            if (target.bounds.equals(value.bounds)) {
+                if (value.view instanceof EditText && !(target.view instanceof EditText)) {
+                    targets.set(targets.indexOf(target), value);
+                }
+                return;
+            }
         }
         targets.add(value);
     }
@@ -462,6 +820,7 @@ public final class TvControls {
         final Rect bounds;
         final List<AccessibilityNodeInfo.AccessibilityAction> actions;
         Zone zone = Zone.CONTENT;
+        CharSequence label;
 
         Target(View view, AccessibilityNodeProvider provider, int id, Rect bounds,
                List<AccessibilityNodeInfo.AccessibilityAction> actions) {
@@ -470,6 +829,7 @@ public final class TvControls {
             this.id = id;
             this.bounds = bounds;
             this.actions = actions == null ? null : new ArrayList<>(actions);
+            this.label = view.getContentDescription();
         }
 
         long area() { return (long) bounds.width() * bounds.height(); }
@@ -499,7 +859,13 @@ public final class TvControls {
             int sign = direction == KeyEvent.KEYCODE_DPAD_DOWN || direction == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
             boolean vertical = direction == KeyEvent.KEYCODE_DPAD_UP || direction == KeyEvent.KEYCODE_DPAD_DOWN;
             boolean canScroll = vertical ? view.canScrollVertically(sign) : view.canScrollHorizontally(sign);
-            return canScroll && (activate(pageAction) || activate(genericAction));
+            if (!canScroll) return false;
+            if (activate(pageAction) || activate(genericAction)) return true;
+            if (vertical) {
+                view.scrollBy(0, sign * Math.max(1, view.getHeight() / 2));
+                return true;
+            }
+            return false;
         }
     }
 
@@ -543,6 +909,7 @@ public final class TvControls {
                         node.getBoundsInScreen(bounds);
                         if (!bounds.intersect(screen)) continue;
                         Target item = new Target(view, provider, id, bounds, node.getActionList());
+                        item.label = node.getContentDescription() != null ? node.getContentDescription() : node.getText();
                         if (node.isScrollable() || item.has(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                                 || item.has(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
                                 || item.has(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId())
@@ -588,3 +955,4 @@ public final class TvControls {
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 }
+
