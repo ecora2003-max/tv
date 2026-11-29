@@ -6,7 +6,15 @@ Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.an
 
 - Jeden neuen TV-Build als **separate APK-Datei** im Google-Drive-Ordner **Apple Music** speichern, mit dem Namen **Apple Music TV.N.apk** (z. B. `Apple Music TV.4.apk`). Vorhandene APK-Dateien niemals ersetzen oder löschen; alle veröffentlichten Builds bleiben erhalten. Keine Datums- oder Gerätebezeichnung im Dateinamen. Die bis TV.3 verwendete Datei `Apple Music.apk` bleibt unverändert erhalten.
 - Die installierte App trägt weiterhin das Label **Apple Music**. Die Versionsnummer steht im Manifest. `python tools/SetTvVersion.py unsigned-base.apk unsigned-versioned.apk 1` setzt für TV-Build 1 den Namen `7.0.0-TV.1` und versionCode `1615` (ursprünglicher Build 1614 + TV-Buildnummer). Bei jeder neuen Veröffentlichung die TV-Buildnummer um eins erhöhen, ausgehend vom unveränderten Basismanifest; danach ausrichten, mit dem hinterlegten Keystore signieren und prüfen.
-- Aktuelle veröffentlichte Revision: **TV.5** (`7.0.0-TV.5`, versionCode 1619). SHA-256 der APK: `7b373a3e14bac43bbcb41e12a8acff55be60717e44981c447a649ab96f28dd19`. Das unveränderte Signaturzertifikat lautet `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7`. Direktes Update über TV.1–TV.4 möglich; Gerätetest ausstehend.
+- Aktuelle veröffentlichte Revision: **TV.6** (`7.0.0-TV.6`, versionCode 1620). SHA-256 der APK: `70163be5af59d5e146cba6e945606f37424408e5240b03a34fae467b265b6466`. Das unveränderte Signaturzertifikat lautet `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7`. Direktes Update über TV.1–TV.5 möglich; Gerätetest ausstehend.
+
+## TV.6 – tatsächliche obere Leiste und Fokus-Routing (29.11.2026)
+
+- Der native Container `top_nav_tabs` belegt unter der Tablet-Konfiguration die gesamte Bildschirmbreite. Die Positionsberechnung verwendet nun die tatsächlichen Koordinaten aus dem Navigationsmodell bzw. die gemessenen Tab-Hitboxen; der breite Wrapper ist kein Positionierungsanker.
+- Vor der Zonenklassifizierung werden die nativen Toolbar-Aktionen im gesamten sichtbaren Baum gesucht und ausschließlich der oberen Zone zugeordnet. Die horizontale Folge ist explizit: Navigations-Tabs, bei Mediathek Playlist erstellen, dann Überlaufmenü. Die Position wird an der horizontalen Mittelachse und dem gleichmäßigen Abstand zur Navigation berechnet. Die Klickaktionen bleiben nativ.
+- Langes ↑ aus dem Hauptinhalt führt zunächst zu einer sichtbaren Suchleiste (auch im Suchverlauf und bei vorhandenen Mediathek-Suchfeldern), kurzes ↑ danach zur aktiven Sektion. Ohne Suchleiste führt langes ↑ direkt zum aktiven Tab. ↓ stellt die zuletzt fokussierte Stelle wieder her.
+- Alle fünf JVM-Tests, DEX-Build, APK-Signatur, ZIP-Integrität und Ausrichtung bestanden. Gegenüber TV.5 ausschließlich Manifest und classes9.dex geändert. Die tatsächliche Compose-Positionierung und Fernbedienungsnavigation auf dem Philips sind noch zu testen.
+- [Apple Music TV.6.apk](https://drive.google.com/file/d/1qb5e4gOPG6AT73YaVy4Lmb0mH6y-o5d2/view?usp=drivesdk) separat im Drive-Ordner gespeichert. TV.5 und frühere Versionen bleiben unangetastet.
 
 ## TV.5 – Album-/Playlist-Detailnavigation (29.11.2026)
 
