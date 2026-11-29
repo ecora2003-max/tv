@@ -111,7 +111,9 @@ public final class TvControls {
             SEARCH_BAR = 0x7f0a0972, SEARCH_EDIT = 0x7f0a098a,
             SEARCH_VIEW = 0x7f0a0998, SEARCH_BODY = 0x7f0a03fe,
             SEARCH_DUMMY = 0x7f0a032b, MINI_PLAYER = 0x7f0a078c,
-            MINI_PLAYER_CONTENT = 0x7f0a0790, MORE_OPTIONS = 0x7f1406fa;
+            MINI_PLAYER_CONTENT = 0x7f0a0790, MORE_OPTIONS = 0x7f1406fa,
+            LANDING_LIST = 0x7f0a06b6, LANDING_ARTWORK = 0x7f0a097c,
+            RECENT_LIST = 0x7f0a0987;
 
     private static boolean inside(View view, View ancestor) {
         if (ancestor == null) return false;
@@ -157,6 +159,27 @@ public final class TvControls {
         private boolean libraryGrid;
         private GridMotion gridMotion;
         private ValueAnimator nativeGridAnimator;
+        private ViewGroup genreList, recentList;
+        private Rect genreOriginalClip;
+        private int genreOriginalPadding, genreAppliedPadding, genreGap, genreClipTop;
+        private int recentBasePadding, recentAppliedPadding, recentAnchor = Integer.MIN_VALUE;
+        private final int[] recentHome = {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+        private int recentWidth;
+        private int recentCount = -1;
+        private RecentMotion recentMotion;
+        private ValueAnimator recentAnimator;
+        private final ArrayDeque<Integer> recentKeys = new ArrayDeque<>();
+
+        private static final class RecentMotion {
+            final ViewGroup list;
+            final int position, direction;
+            int attempts;
+            RecentMotion(ViewGroup list, int position, int direction) {
+                this.list = list;
+                this.position = position;
+                this.direction = direction;
+            }
+        }
 
         private static final class GridMotion {
             final Target origin;
@@ -200,7 +223,7 @@ public final class TvControls {
             };
             decor.getViewTreeObserver().addOnPreDrawListener(() -> {
                 updateSearch();
-                if (gridMotion != null) trackGridFocus();
+                if (gridMotion != null || recentMotion != null) trackGridFocus();
                 return true;
             });
         }
@@ -277,6 +300,7 @@ public final class TvControls {
                 }
             }
             boolean ime = imeVisible();
+            updateSearchViewport(ime);
             if (ime && !imeWasVisible) {
                 cancelGridMotion();
                 if (edit != null) restoreSearchFocus = true;
@@ -302,6 +326,177 @@ public final class TvControls {
                 pendingSearch = false;
                 if (!ime) openSearchEditor();
             }
+        }
+
+        private static Rect actualBounds(View view) {
+            int[] xy = new int[2];
+            view.getLocationOnScreen(xy);
+            return new Rect(xy[0], xy[1], xy[0] + view.getWidth(), xy[1] + view.getHeight());
+        }
+
+        private void setVerticalPadding(View view, int top, int bottom) {
+            if (view.getPaddingTop() != top || view.getPaddingBottom() != bottom)
+                view.setPadding(view.getPaddingLeft(), top, view.getPaddingRight(), bottom);
+        }
+
+        private void resetRecentGeometry() {
+            recentAnchor = Integer.MIN_VALUE;
+            java.util.Arrays.fill(recentHome, Integer.MIN_VALUE);
+            recentCount = -1;
+        }
+
+        // The native landing RecyclerView is drawn inside a full-window BlurTarget.
+        // Constrain its actual drawing, not just the focus overlay.
+        private void updateSearchViewport(boolean ime) {
+            View candidate = expandedHeader == null && visibleBounds(landingHeader) != null
+                    ? decor.findViewById(LANDING_LIST) : null;
+            ViewGroup nextGenre = candidate instanceof ViewGroup && candidate.isShown() ? (ViewGroup) candidate : null;
+            if (nextGenre != genreList) {
+                if (genreList != null) {
+                    genreList.setClipBounds(genreOriginalClip);
+                    if (genreList.getPaddingTop() == genreAppliedPadding)
+                        setVerticalPadding(genreList, genreOriginalPadding, genreList.getPaddingBottom());
+                }
+                genreList = nextGenre;
+                genreGap = 0;
+                genreClipTop = 0;
+                if (genreList != null) {
+                    genreOriginalClip = genreList.getClipBounds();
+                    genreOriginalPadding = genreAppliedPadding = genreList.getPaddingTop();
+                }
+            }
+            if (genreList != null && genreList.getHeight() > 0) {
+                Rect header = visibleBounds(landingHeader);
+                if (header != null) {
+                    Rect first = null;
+                    int gap = 0, horizontalGap = 0;
+                    // Measure artwork gaps from adjacent RecyclerView rows.
+                    List<Rect> artwork = new ArrayList<>();
+                    collectGenreArtwork(genreList, artwork);
+                    artwork.sort((a,b) -> Integer.compare(a.top,b.top));
+                    for (Rect a : artwork) {
+                        if (first == null || a.top < first.top) first = a;
+                        for (Rect b : artwork) {
+                            int verticalGap = b.top - a.bottom;
+                            if (verticalGap > 0 && verticalGap <= dp(32)
+                                    && Math.abs(a.centerX()-b.centerX()) < dp(8))
+                                gap = gap == 0 ? verticalGap : Math.min(gap, verticalGap);
+                            int sideGap = b.left - a.right;
+                            if (sideGap > 0 && sideGap <= dp(32) && Math.abs(a.top-b.top) < dp(4))
+                                horizontalGap = horizontalGap == 0 ? sideGap : Math.min(horizontalGap, sideGap);
+                        }
+                    }
+                    if (gap > 0) genreGap = gap;
+                    else if (genreGap == 0) genreGap = horizontalGap > 0 ? horizontalGap : dp(10);
+                    int boundary = header.bottom + genreGap;
+                    Rect raw = actualBounds(genreList);
+                    genreClipTop = Math.max(raw.top, boundary);
+                    Rect clip = new Rect(0, Math.max(0, Math.min(raw.height(), boundary - raw.top)),
+                            raw.width(), raw.height());
+                    if (genreOriginalClip != null) clip.intersect(genreOriginalClip);
+                    if (!clip.equals(genreList.getClipBounds())) genreList.setClipBounds(clip);
+                    // At the very beginning also position the first artwork at the
+                    // boundary, so the gap is equally large before the first tile.
+                    if (!genreList.canScrollVertically(-1) && first != null && !ime && !genreList.isLayoutRequested()) {
+                        int padding = genreList.getPaddingTop();
+                        if (padding != genreAppliedPadding) genreOriginalPadding = padding;
+                        int corrected = Math.max(0, padding + boundary - first.top);
+                        if (Math.abs(corrected - padding) > 1) {
+                            genreAppliedPadding = corrected;
+                            setVerticalPadding(genreList, corrected, genreList.getPaddingBottom());
+                        }
+                    }
+                }
+            }
+            candidate = expandedHeader != null ? decor.findViewById(RECENT_LIST) : null;
+            ViewGroup nextRecent = candidate instanceof ViewGroup && candidate.isShown() ? (ViewGroup) candidate : null;
+            if (nextRecent != recentList) {
+                cancelRecentMotion();
+                if (recentList != null && recentList.getPaddingBottom() == recentAppliedPadding)
+                    setVerticalPadding(recentList, recentList.getPaddingTop(), recentBasePadding);
+                recentList = nextRecent;
+                resetRecentGeometry();
+                if (recentList != null) {
+                    recentBasePadding = recentAppliedPadding = recentList.getPaddingBottom();
+                    recentWidth = recentList.getWidth();
+                }
+            }
+            if (recentList != null && !ime && !recentList.isLayoutRequested()) {
+                if (recentWidth != recentList.getWidth()) {
+                    resetRecentGeometry();
+                    recentWidth = recentList.getWidth();
+                }
+                int count = adapterCount(recentList);
+                if (count >= 0 && recentCount != count) {
+                    if (!recentList.canScrollVertically(-1)) resetRecentGeometry();
+                    recentCount = count;
+                }
+                int top = actualBounds(recentList).top;
+                if (!recentList.canScrollVertically(-1)) {
+                    for (int pos = 1; pos <= 3; pos++) {
+                        View row = attachedRow(recentList, pos);
+                        if (row != null) recentHome[pos] = actualBounds(row).top - top;
+                    }
+                    if (recentHome[3] != Integer.MIN_VALUE) recentAnchor = recentHome[3];
+                }
+                if (recentAnchor != Integer.MIN_VALUE && count >= 4) {
+                    View last = attachedRow(recentList, count - 1);
+                    View penultimate = attachedRow(recentList, count - 2);
+                    View third = attachedRow(recentList, 3);
+                    int approxHeight = third != null ? third.getHeight()
+                            : (recentHome[2] != Integer.MIN_VALUE ? recentHome[3]-recentHome[2] : dp(64));
+                    int a = penultimate != null ? penultimate.getHeight() : approxHeight;
+                    int b = last != null ? last.getHeight() : approxHeight;
+                    int padding = recentList.getPaddingBottom();
+                    if (padding != recentAppliedPadding) recentBasePadding = padding;
+                    Rect playerBounds = visibleBounds(player);
+                    int end = recentAnchor+a+b;
+                    if (playerBounds != null) end = Math.min(end, playerBounds.top-top-dp(2));
+                    int needed = Math.max(recentBasePadding, recentList.getHeight()-end);
+                    if (padding != needed) {
+                        recentAppliedPadding = needed;
+                        setVerticalPadding(recentList, recentList.getPaddingTop(), needed);
+                    }
+                }
+            }
+        }
+
+        private void collectGenreArtwork(View view, List<Rect> output) {
+            if (view.getId() == LANDING_ARTWORK && view.isShown() && view.getHeight() > 0) {
+                output.add(actualBounds(view)); return;
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) view;
+                for (int i=0; i<g.getChildCount(); i++) collectGenreArtwork(g.getChildAt(i),output);
+            }
+        }
+
+        // RecyclerView.M(View) is getChildLayoutPosition and adapter.d() is
+        // getItemCount in the pinned 1614 DEX. Recent controller inserts its
+        // "recently_searched_header" model at position zero.
+        private static int adapterPosition(ViewGroup list, View child) {
+            if (list == null || child == list || !inside(child,list)) return -1;
+            while (child.getParent() != list) child = (View) child.getParent();
+            try {
+                return (Integer) Class.forName("androidx.recyclerview.widget.RecyclerView")
+                        .getMethod("M", View.class).invoke(null, child);
+            } catch (ReflectiveOperationException | RuntimeException e) { return -1; }
+        }
+
+        private static int adapterCount(ViewGroup list) {
+            try {
+                Method get = list.getClass().getMethod("getAdapter");
+                Object adapter = get.invoke(list);
+                return adapter == null ? 0 : (Integer) get.getReturnType().getMethod("d").invoke(adapter);
+            } catch (ReflectiveOperationException | RuntimeException e) { return -1; }
+        }
+
+        private static View attachedRow(ViewGroup list, int position) {
+            for (int i=0; i<list.getChildCount(); i++) {
+                View row = list.getChildAt(i);
+                if (adapterPosition(list,row)==position) return row;
+            }
+            return null;
         }
 
         private void focusEditTarget() {
@@ -571,6 +766,10 @@ public final class TvControls {
         }
 
         private void shortVertical(int key) {
+            if (recentMotion != null) {
+                if (recentKeys.size() < 4) recentKeys.addLast(key);
+                return;
+            }
             if (gridMotion != null) {
                 if (gridKeys.size() < 4) gridKeys.addLast(key);
                 return;
@@ -590,6 +789,7 @@ public final class TvControls {
 
         private void moveWithinZone(int key) {
             boolean vertical = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN;
+            if (vertical && zone == Zone.CONTENT && startRecentStep(key)) return;
             if (vertical && zone == Zone.CONTENT && startGridStep(key)) return;
             Target next = inDirection(current.bounds, key);
             if (next != null) {
@@ -605,9 +805,131 @@ public final class TvControls {
             }
         }
 
+        private boolean isRecentRow(Target item) {
+            return item != null && recentList != null && item.provider == null
+                    && inside(item.view, recentList) && item.rawBounds.width() >= screen.width() * .55f
+                    && adapterPosition(recentList, item.view) >= 1;
+        }
+
+        private final List<Target> recentRows = new ArrayList<>();
+
+        private Target recentTarget(int position) {
+            Target best = null;
+            for (Target item : recentRows) {
+                if (adapterPosition(recentList, item.view) == position
+                        && (best == null || item.rawBounds.width() > best.rawBounds.width())) best = item;
+            }
+            return best;
+        }
+
+        private boolean startRecentStep(int direction) {
+            if (recentList == null || current == null || !inside(current.view,recentList)) return false;
+            int position = adapterPosition(recentList,current.view), count = adapterCount(recentList);
+            if (position < 0 || count < 0) return false;
+            if (position == 1 && direction == KeyEvent.KEYCODE_DPAD_UP) {
+                switchZone(Zone.SEARCH_HEADER);
+                return true;
+            }
+            int next = direction == KeyEvent.KEYCODE_DPAD_DOWN ? Math.max(1,position+1) : position-1;
+            if (next < 1 || next >= count) return true;
+            RecentMotion motion = new RecentMotion(recentList,next,direction);
+            recentMotion = motion;
+            findRecentDestination(motion);
+            return true;
+        }
+
+        private void findRecentDestination(RecentMotion motion) {
+            if (recentMotion != motion || motion.list != recentList || !active || zone != Zone.CONTENT) return;
+            Target tile = recentTarget(motion.position);
+            if (tile != null) {
+                current = tile;
+                draw();
+                decor.postOnAnimation(() -> decor.postDelayed(() -> alignRecent(motion),80L));
+                return;
+            }
+            int sign = motion.direction == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+            if (motion.attempts++ >= 6 || !recentList.canScrollVertically(sign)) {
+                finishRecentMotion(motion); return;
+            }
+            recentList.scrollBy(0,sign*Math.max(dp(20),current.rawBounds.height()/2));
+            decor.postDelayed(() -> {
+                if (recentMotion == motion) { if (refresh(true)) findRecentDestination(motion); else finishRecentMotion(motion); }
+            },50L);
+        }
+
+        private void alignRecent(RecentMotion motion) {
+            if (recentMotion != motion || motion.list != recentList || !active || zone != Zone.CONTENT) return;
+            Target tile = recentTarget(motion.position);
+            View row = attachedRow(recentList,motion.position);
+            if (tile == null || row == null) { finishRecentMotion(motion); return; }
+            current = tile;
+            Rect rowBounds = actualBounds(row);
+            int position = motion.position, count = adapterCount(recentList);
+            int listTop = actualBounds(recentList).top;
+            int previousHeight = row.getHeight();
+            View previous = attachedRow(recentList,position-1);
+            if (previous != null) previousHeight = previous.getHeight();
+            int desired = RecentGeometry.targetTop(position,count,recentHome,recentAnchor,previousHeight);
+            if (desired == Integer.MIN_VALUE) {
+                // If touch scrolling entered the history below the first rows,
+                // use the normal one-row reveal until the original slot is measured.
+                if (position <= 3 && recentList.canScrollVertically(-1))
+                    desired = recentList.getPaddingTop();
+                else { finishRecentMotion(motion); return; }
+            }
+            // For the final entry, only compensate if it would be obscured
+            // by the floating player; it normally remains one slot below.
+            Rect bottom = visibleBounds(player);
+            if (bottom != null) {
+                int availableEnd = bottom.top-listTop-dp(2);
+                // Make room for the final row while aligning the penultimate,
+                // not on the subsequent keypress to the final row.
+                View next = attachedRow(recentList,position+1);
+                int nextHeight = next == null ? rowBounds.height() : next.getHeight();
+                desired = RecentGeometry.fitEnd(desired,position,count,rowBounds.height(),
+                        nextHeight,availableEnd);
+            }
+            int delta = rowBounds.top-listTop-desired;
+            if (Math.abs(delta)<=2 || motion.attempts++>=6
+                    || !recentList.canScrollVertically(delta>0?1:-1)) {
+                finishRecentMotion(motion); return;
+            }
+            recentAnimator = ValueAnimator.ofInt(0,delta);
+            recentAnimator.setDuration(170L);
+            recentAnimator.setInterpolator(new DecelerateInterpolator());
+            final int[] offset = {0};
+            recentAnimator.addUpdateListener(value -> {
+                if (recentMotion != motion || recentList != motion.list) return;
+                int next = (Integer) value.getAnimatedValue();
+                recentList.scrollBy(0,next-offset[0]);
+                offset[0]=next;
+            });
+            recentAnimator.start();
+            decor.postDelayed(() -> {
+                if (recentMotion == motion) { if (refresh(true)) alignRecent(motion); else finishRecentMotion(motion); }
+            },220L);
+        }
+
+        private void finishRecentMotion(RecentMotion motion) {
+            if (recentMotion != motion) return;
+            recentMotion = null;
+            if (recentAnimator != null) { recentAnimator.cancel(); recentAnimator=null; }
+            draw();
+            Integer next = recentKeys.pollFirst();
+            if (next != null) decor.post(() -> { if(active && zone==Zone.CONTENT) shortVertical(next); });
+        }
+
+        private void cancelRecentMotion() {
+            recentMotion=null;
+            if (recentAnimator != null) { recentAnimator.cancel(); recentAnimator=null; }
+            recentKeys.clear();
+        }
+
         private boolean isGridTile(Target item) {
             return item != null && gridRoot != null && inside(item.view, gridRoot)
-                    && item.zone == Zone.CONTENT && GridGeometry.isTile(screen, item.rawBounds);
+                    && item.zone == Zone.CONTENT
+                    && (libraryGrid || (genreList != null && inside(item.view,genreList)))
+                    && GridGeometry.isTile(screen, item.rawBounds);
         }
 
         private Target gridContainer(Target tile) {
@@ -756,6 +1078,8 @@ public final class TvControls {
             // excluding the text below it, and the actual gap between the bars.
             Rect artwork = tileArtwork(tile);
             int delta = GridGeometry.alignmentDelta(artworkViewport, artwork);
+            if (inside(tile.view,genreList) && genreClipTop > 0)
+                delta = Math.min(delta, artwork.top-genreClipTop);
             if (Math.abs(delta) <= 2 || motion.attempts >= 4
                     || (motion.attempts > 0 && tile.rawBounds.top == motion.lastTop)) {
                 finishGridMotion(motion);
@@ -811,7 +1135,10 @@ public final class TvControls {
             } catch (RuntimeException ex) { bounds = null; raw = null; }
             boolean rawChanged = raw != null && !current.rawBounds.equals(raw);
             if (raw != null) current.rawBounds.set(raw);
-            if (bounds == null || !bounds.intersect(contentBounds)) {
+            Rect viewport = new Rect(contentBounds);
+            if (inside(current.view,genreList) && genreClipTop>0)
+                viewport.top = Math.max(viewport.top,genreClipTop);
+            if (bounds == null || !bounds.intersect(viewport)) {
                 if (ring.getCallback() != null) decor.getOverlay().remove(ring);
                 return;
             }
@@ -834,6 +1161,7 @@ public final class TvControls {
         }
 
         private void cancelGridMotion() {
+            cancelRecentMotion();
             gridMotion = null;
             if (nativeGridAnimator != null) {
                 nativeGridAnimator.cancel();
@@ -847,6 +1175,10 @@ public final class TvControls {
             if (!refresh(true) || destination == zone) return;
             Target previous = remembered.get(destination);
             Target selected = firstInZone(destination, previous, current);
+            if (destination == Zone.CONTENT && zone == Zone.SEARCH_HEADER && recentList != null) {
+                Target first = recentTarget(1);
+                if (first != null) selected=first;
+            }
             if (destination == Zone.SEARCH_HEADER && edit != null) {
                 for (Target item : targets) {
                     if (item.view == edit) { selected = item; break; }
@@ -869,6 +1201,7 @@ public final class TvControls {
             targets.clear();
             scrollers.clear();
             gridTiles.clear();
+            recentRows.clear();
             gridRoot = expandedHeader == null ? findGridRoot() : null;
             collect(decor, true);
             classifyZones();
@@ -880,6 +1213,10 @@ public final class TvControls {
                         break;
                     }
                 }
+            }
+            if (recentMotion != null && zone == Zone.CONTENT) {
+                Target destination = recentTarget(recentMotion.position);
+                if (destination != null) retained = destination;
             }
             if (retained == null && gridMotion != null && zone == Zone.CONTENT && current != null)
                 retained = liveTile(current);
@@ -950,6 +1287,12 @@ public final class TvControls {
                 // Retain their real geometry for the grid selection even if they're
                 // not directly focusable within the bounded content area yet.
                 if (isGridTile(item)) gridTiles.add(item);
+                if (isRecentRow(item)) recentRows.add(item);
+                if (inside(item.view, genreList) && genreClipTop > 0) {
+                    Rect genreBounds = new Rect(contentBounds);
+                    genreBounds.top = Math.max(genreBounds.top, genreClipTop);
+                    if (!item.bounds.intersect(genreBounds)) { iterator.remove(); continue; }
+                }
                 // Clip the input/focus region, not the app's global layout.
                 if (item.zone == Zone.CONTENT && !item.bounds.intersect(contentBounds)) iterator.remove();
                 else if (item.zone == Zone.CONTENT && item.bounds.height() < dp(12)) iterator.remove();
@@ -1105,8 +1448,10 @@ public final class TvControls {
             }
             // Keep the actual ring geometry, then clip the drawing itself. This
             // avoids an artificial edge when the card passes under a fixed bar.
-            Rect local = new Rect(isGridTile(current) ? current.rawBounds : current.bounds);
+            Rect local = new Rect(isGridTile(current) || isRecentRow(current) ? current.rawBounds : current.bounds);
             Rect clip = zone == Zone.CONTENT ? new Rect(contentBounds) : new Rect(screen);
+            if (zone == Zone.CONTENT && inside(current.view,genreList) && genreClipTop > 0)
+                clip.top = Math.max(clip.top,genreClipTop);
             if (!Rect.intersects(local, clip)) {
                 if (ring.getCallback() != null) decor.getOverlay().remove(ring);
                 return;
@@ -1232,6 +1577,23 @@ public final class TvControls {
                 return true;
             }
             return false;
+        }
+    }
+
+    static final class RecentGeometry {
+        // Position 0 is the non-media history header. First three rows keep
+        // their original positions. The last row keeps the fourth slot.
+        static int targetTop(int position,int count,int[] home,int anchor,int precedingHeight) {
+            if (position < 1 || position >= count) return Integer.MIN_VALUE;
+            if (position <= 3) return home[position];
+            if (anchor == Integer.MIN_VALUE) return Integer.MIN_VALUE;
+            return position == count-1 ? anchor+precedingHeight : anchor;
+        }
+
+        static int fitEnd(int desired, int position, int count, int height, int nextHeight, int end) {
+            if (position == count-1) return Math.min(desired,end-height);
+            if (position == count-2 && position>=3) return Math.min(desired,end-height-nextHeight);
+            return desired;
         }
     }
 
