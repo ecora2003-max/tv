@@ -5,9 +5,20 @@ Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.an
 ## Nachtrag: kachelspezifische TV-Navigation und Signatursicherung (29.11.2026)
 
 - Genres und die Mediathek verwenden eine separate vertikale Kachelnavigation. Kurze ↑/↓ wechseln zur nächsten Reihe in derselben bzw. nächstgelegenen Spalte. Der Scrollabstand wird in Pixeln bis zur **Oberkante auf der horizontalen Bildschirmmitte** berechnet. Bei noch nicht sichtbaren Lazy-Grid-Reihen werden kleine Scrollschritte verwendet; nach dem Layout wird die Position nachgemessen und korrigiert. An physikalischen Scrollgrenzen wird die Bewegung begrenzt. Lange ↑/↓ verlassen weiterhin den Inhaltsbereich.
-- Native Views werden mit `scrollBy`, Compose-Grids über die im Originalbuild 1614 verifizierte `ScrollBy`-Semantik angesteuert. Der statische Fokuszonentest und `GridNavigationTest` bestanden. Die tatsächliche TV-Bedienung ist noch zu testen. Die APK ist gebaut und ausgerichtet; die bisherige Signatur muss nach Entsperren des gelieferten Keystores überprüft werden.
+- Native Views werden mit `scrollBy`, Compose-Grids über die im Originalbuild 1614 verifizierte `ScrollBy`-Semantik angesteuert. Der statische Fokuszonentest und `GridNavigationTest` bestanden. Die tatsächliche TV-Bedienung ist noch zu testen. Die APK ist gebaut und ausgerichtet; die Signaturprüfung des gelieferten Keystores ergab ein abweichendes Zertifikat (siehe unten).
 - Der Nutzer stellte `emulator-test.jks` bereit. Das öffentliche Repository enthält **nur** dessen zusätzlich AES-256-GCM-verschlüsseltes Backup [signing/emulator-test.jks.aes256gcm.json](signing/emulator-test.jks.aes256gcm.json). Die Entschlüsselungsdatei `Apple-Music-TV-signing-backup-recovery.key` wurde getrennt privat gesichert; sie und das ursprüngliche Keystore-Passwort dürfen **niemals** in Git eingecheckt werden.
 - Wiederherstellung (Python mit `cryptography`): `python tools/RestoreSigningKey.py signing/emulator-test.jks.aes256gcm.json /privater/pfad/Apple-Music-TV-signing-backup-recovery.key /privater/pfad/emulator-test.jks`. Der Wiederherstellungstest entsprach bytegenau dem vom Nutzer bereitgestellten Keystore. Dessen interner Signaturschlüssel ist noch passwortgeschützt.
+
+### Signierter Grid-Snap-Build
+
+`Apple-Music-7.0.0-Atmos-Philips-55OLED708-Grid-Snap-armv7.apk` wurde mit dem bereitgestellten Keystore (Alias `emulator`) signiert. Signaturprüfung, ZIP-Ausrichtung und der APK-Eintragvergleich waren erfolgreich; gegenüber DPad-Zones sind nur `classes8.dex` und `classes9.dex` abweichend (abgesehen von der Signatur).
+
+```text
+SHA-256 APK: f9c8240841a9d9631fff3924402f116406af1ac894158eb7e47961732d185566
+SHA-256 Signaturzertifikat: 75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7
+```
+
+**Achtung:** Dieses Zertifikat stimmt weder mit dem ursprünglichen DPad-Zones-Zertifikat noch mit der Search-Zones-Testsignatur überein. Ein Wechsel auf diesen Build erfordert eine einmalige Deinstallation, sofern eine der beiden anderen Signaturen installiert ist. Künftige Builds mit genau diesem Keystore können direkt aktualisiert werden. Der Gerätetest steht weiterhin aus. Das Passwort wird nicht im Repository gespeichert.
 
 ## Teststand vom 29. November 2026
 
