@@ -121,7 +121,7 @@ public final class TvControls {
             MINI_PLAYER_CONTENT = 0x7f0a0790, MORE_OPTIONS = 0x7f1406fa,
             LANDING_LIST = 0x7f0a06b6, LANDING_ARTWORK = 0x7f0a097c,
             RECENT_LIST = 0x7f0a0987, RECENT_CLEAR = 0x7f0a0652,
-            NEW_PLAYLIST = 0x7f140784;
+            NEW_PLAYLIST = 0x7f140784, LIBRARY_SEARCH = 0x7f0a06cb, ARTIST_LIBRARY_SEARCH = 0x7f0a010b;
 
     private static boolean inside(View view, View ancestor) {
         if (ancestor == null) return false;
@@ -149,7 +149,7 @@ public final class TvControls {
         private final ViewGroup decor;
         private final Rect contentBounds = new Rect();
         private final Rect artworkViewport = new Rect();
-        private View topNav, player, tabHost, appBar, expandedHeader, landingHeader;
+        private View topNav, player, tabHost, appBar, expandedHeader, landingHeader, localSearchHeader;
         private EditText edit;
         private View marginHeader;
         private int originalMargin, extraMargin;
@@ -184,6 +184,7 @@ public final class TvControls {
         private final List<Target> topActions = new ArrayList<>();
         private String section = "", topActionSection = "";
         private long lastTopLayout;
+        private Rect measuredTopNav;
         private final java.util.Map<String, Target> mainReturn = new java.util.HashMap<>();
         private final java.util.Map<String, Target> upperReturn = new java.util.HashMap<>();
         private final java.util.Map<String, Zone> upperReturnZone = new java.util.HashMap<>();
@@ -285,7 +286,7 @@ public final class TvControls {
                 verticalWasLong = true;
                 cancelDetailMotion();
                 if (pendingVerticalKey == KeyEvent.KEYCODE_DPAD_UP)
-                    switchZone(genreList != null && zone == Zone.CONTENT ? Zone.SEARCH_HEADER : Zone.TOP);
+                    switchZone(TopGeometry.upDestination(zone,hasSearchHeader()));
                 else switchZone(Zone.PLAYER);
             };
             decor.getViewTreeObserver().addOnPreDrawListener(() -> {
@@ -336,6 +337,13 @@ public final class TvControls {
                     originalMargin = ((ViewGroup.MarginLayoutParams) header.getLayoutParams()).topMargin;
             }
             expandedHeader = header;
+            localSearchHeader = null;
+            if (expandedHeader == null && visibleBounds(landingHeader) == null) {
+                for (int id : new int[]{LIBRARY_SEARCH, ARTIST_LIBRARY_SEARCH}) {
+                    View candidate = root.findViewById(id);
+                    if (visibleBounds(candidate) != null) { localSearchHeader = candidate; break; }
+                }
+            }
             if (header != null && header.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
                 Rect nav = visibleBounds(topNav);
                 View parent = (View) header.getParent();
@@ -625,120 +633,181 @@ public final class TvControls {
             catch (RuntimeException ex) { return false; }
         }
 
+        private List<Target> navTabs(List<Target> source) {
+            List<Target> tabs=new ArrayList<>();
+            Rect host=visibleBounds(topNav);
+            if(host==null)return tabs;
+            for (Target t:source) if(inside(t.view,topNav)
+                    && t.bounds.width()<screen.width()*.34f
+                    && t.bounds.height()<=host.height())tabs.add(t);
+            tabs.sort((a,b)->Integer.compare(a.bounds.centerX(),b.bounds.centerX()));
+            return tabs;
+        }
+
         private Target activeTabTarget() {
+            List<Target> tabs = navTabs(targets);
             Target fallback = null;
-            List<Target> tabs = new ArrayList<>();
-            for (Target t : targets) {
-                if (t.zone != Zone.TOP || !inside(t.view,topNav)) continue;
-                tabs.add(t);
+            for (Target t:tabs) {
                 if (labelIs(t,tabLabelId(section))) return t;
                 if (t.selected) fallback=t;
             }
             if (fallback != null) return fallback;
-            tabs.sort((a,b)->Integer.compare(a.bounds.centerX(),b.bounds.centerX()));
             int index = TopGeometry.tabIndex(section);
-            if (tabs.size()==6 && index>=0) return tabs.get(index);
-            return null;
+            if (index>=1 && tabs.size()>=6) return tabs.get(index);
+            return tabs.isEmpty()?null:tabs.get(Math.max(0,Math.min(tabs.size()-1,index-1)));
         }
 
         private boolean isTopBubble(Target t) {
-            if (inside(t.view,topNav)) return false;
-            if(section.equals(topActionSection)) for (Target b : topActions) if (t.sameControl(b)) return true;
-            return (labelIs(t,MORE_OPTIONS) || labelIs(t,NEW_PLAYLIST))
-                    && t.bounds.width()<=dp(85) && t.bounds.height()<=dp(80)
-                    && t.bounds.centerY() < screen.top+screen.height()*.16f
-                    && t.bounds.centerX()>screen.centerX();
+            if(t==null || inside(t.view,topNav) || !section.equals(topActionSection)) return false;
+            for (Target b:topActions) if (t.sameControl(b)) return true;
+            return false;
         }
 
-        private void collectBubbleCandidates(View root, List<Target> candidates) {
-            if (root == null || !root.isShown()) return;
+        private void collectBubbleCandidates(View root,List<Target> candidates) {
+            if (root==null || !root.isShown() || root.getAlpha()<=.02f) return;
+            Rect visible=visibleBounds(root);
+            // Only inspect hosts intersecting the upper part of the window.
+            if(visible==null || visible.top>screen.top+screen.height()*.28f) return;
             if (ComposeNodes.isHost(root)) {
-                List<Target> other = new ArrayList<>();
-                ComposeNodes.collect(root,screen,candidates,other,false);
+                ComposeNodes.collect(root,screen,candidates,new ArrayList<>(),false);
                 return;
             }
-            if (root.isClickable() && root.isEnabled()) {
-                Rect r = visibleBounds(root);
-                if (r != null) candidates.add(new Target(root,null,0,r,null));
-            }
-            if (root instanceof ViewGroup) {
+            if(root.isClickable() && root.isEnabled()) addTarget(candidates,new Target(root,null,0,visible,null));
+            if(root instanceof ViewGroup) {
                 ViewGroup g=(ViewGroup)root;
-                for (int i=0;i<g.getChildCount();i++) collectBubbleCandidates(g.getChildAt(i),candidates);
+                for(int i=0;i<g.getChildCount();i++)collectBubbleCandidates(g.getChildAt(i),candidates);
             }
+        }
+
+        private Rect actualTopNav(List<Target> source) {
+            Rect host=visibleBounds(topNav);
+            if(host==null)return null;
+            // top_nav_tabs is match-constraint, not the visible pill. Take
+            // the union of the actual tab hitboxes, or the native nav model's
+            // onGloballyPositioned bounds (which include the pill padding).
+            List<Target> tabs=navTabs(source);
+            List<Rect> rects=new ArrayList<>();
+            for(Target t:tabs) rects.add(t.bounds);
+            Rect measured=TopGeometry.tabBounds(host,rects,dp(4));
+            if(navModel!=null) {
+                try {
+                    Object coordinate=navModel.getClass().getMethod("getTopNavTabsCoordinates").invoke(navModel);
+                    for(Target t:tabs) if(t.provider!=null) {
+                        ComposeNodes.geometryNode(t.view,ComposeNodes.visibleNodes.invoke(ComposeNodes.delegate.get(t.view)),t.id);
+                        Rect model=ComposeNodes.coordinatesBounds(t.view,coordinate);
+                        if(model!=null && model.width()<screen.width()*.85f
+                                && model.height()<screen.height()*.20f
+                                && (measured==null || model.contains(measured.centerX(),measured.centerY())
+                                && model.left<=measured.left+dp(10) && model.right>=measured.right-dp(10)))
+                            return model;
+                        break;
+                    }
+                }catch(ReflectiveOperationException|RuntimeException ignored){}
+            }
+            return measured;
         }
 
         private void updateTopActions() {
             if(gridMotion!=null || recentMotion!=null || categoryJump || detailRoot!=null || detailAwaiting)return;
-            Rect nav = visibleBounds(topNav);
-            if (nav == null || nav.width() <= 0) { topActions.clear(); return; }
             long now=SystemClock.uptimeMillis();
-            if (now-lastTopLayout < 90L) return;
+            if(now-lastTopLayout<90L)return;
             lastTopLayout=now;
             String selected=activeSection();
-            if (!selected.isEmpty()) section=selected;
-            if (!section.equals(topActionSection)) {topActions.clear();topActionSection=section;}
+            if(!selected.isEmpty())section=selected;
             decor.getLocationOnScreen(location);
             screen.set(location[0],location[1],location[0]+decor.getWidth(),location[1]+decor.getHeight());
-            List<Target> options = new ArrayList<>();
-            collectBubbleCandidates(appBar,options);
-            // The library embeds its app-bar buttons in the same Compose host
-            // as the content. Other sections may do so as well.
-            if (options.isEmpty() || "LIBRARY".equals(section)) {
-                options.clear(); collectBubbleCandidates(tabHost,options);
+            List<Target> raw=new ArrayList<>();
+            collectBubbleCandidates(decor,raw);
+            syncTopActions(raw,true);
+        }
+
+        private void syncTopActions(List<Target> source,boolean move) {
+            if(!section.equals(topActionSection)) {
+                topActions.clear();
+                topActionSection=section;
             }
+            Rect nav=actualTopNav(source);
+            if(nav==null){topActions.clear();measuredTopNav=null;return;}
+            measuredTopNav=nav;
+            int desiredCount="LIBRARY".equals(section)?2:1;
             List<Target> proposals=new ArrayList<>();
-            for (Target t:options) {
+            for(Target t:source) {
                 Rect r=t.bounds;
-                if (inside(t.view,topNav) || r.height()>dp(80) || r.width()>dp(85)
-                        || r.centerY()>nav.bottom+dp(48) || r.centerX()<nav.centerX()) continue;
-                if (labelIs(t,MORE_OPTIONS) || labelIs(t,NEW_PLAYLIST) || isTopBubble(t)
-                        || (inside(t.view,appBar) && r.centerX()>screen.left+screen.width()*.80f))
+                boolean known=labelIs(t,MORE_OPTIONS)||labelIs(t,NEW_PLAYLIST)||isTopBubble(t);
+                if(inside(t.view,topNav)||inside(t.view,player)
+                        ||r.centerX()<nav.centerX()
+                        ||r.centerY()>Math.max(nav.bottom+dp(48),screen.top+screen.height()*.18f)
+                        ||r.height()>Math.max(dp(80),nav.height()*2)
+                        ||r.width()>Math.max(dp(85),nav.height()*2)
+                        ||r.width()<dp(16)||r.height()<dp(16))continue;
+                // Section toolbars can live in the fragment's Compose host
+                // rather than in the first View with APP_BAR. Use the whole
+                // visible tree, with a compact far-right geometry fallback.
+                if(known || r.centerX()>Math.max(nav.right,screen.left+screen.width()*.79f)
+                        && r.centerY()<Math.max(nav.bottom+dp(24),screen.top+screen.height()*.14f)
+                        && r.width()<=r.height()*1.8f && r.height()<=r.width()*1.8f)
                     proposals.add(t);
             }
             proposals.sort((a,b)->Integer.compare(a.bounds.centerX(),b.bounds.centerX()));
-            int desiredCount="LIBRARY".equals(section)?2:1;
-            List<Target> chosen=new ArrayList<>();
-            // Prefer verified localized content descriptions; match rightmost
-            // compact action as a fallback only within the real app bar.
-            for (Target t:proposals) if (labelIs(t,NEW_PLAYLIST) && desiredCount==2) {chosen.add(t);break;}
-            for (int i=proposals.size()-1;i>=0;i--) {
+            Target playlist=null,overflow=null;
+            for(Target t:proposals) {
+                if(labelIs(t,NEW_PLAYLIST) && desiredCount==2)playlist=t;
+                if(labelIs(t,MORE_OPTIONS) && (overflow==null ||
+                        Math.abs(t.bounds.centerY()-nav.centerY())<Math.abs(overflow.bounds.centerY()-nav.centerY())))overflow=t;
+            }
+            if(overflow==null)for(int i=proposals.size()-1;i>=0;i--){
                 Target t=proposals.get(i);
-                if (labelIs(t,MORE_OPTIONS)) {chosen.add(t);break;}
+                if(t!=playlist && !labelIs(t,NEW_PLAYLIST)){overflow=t;break;}
             }
-            if (chosen.size()<desiredCount) {
-                for (int i=proposals.size()-1;i>=0 && chosen.size()<desiredCount;i--) {
+            if(desiredCount==2 && playlist==null && overflow!=null)
+                for(int i=proposals.size()-1;i>=0;i--){
                     Target t=proposals.get(i);
-                    if (!chosen.contains(t) && (inside(t.view,appBar) || isTopBubble(t))) chosen.add(t);
+                    if(t!=overflow && t.bounds.centerX()<overflow.bounds.centerX()
+                            && Math.abs(t.bounds.centerY()-overflow.bounds.centerY())<=Math.max(dp(24),nav.height())
+                            && t.bounds.width()>=overflow.bounds.width()*.5f){playlist=t;break;}
                 }
-            }
-            chosen.sort((a,b)->Integer.compare(a.bounds.centerX(),b.bounds.centerX()));
-            topActions.clear(); topActions.addAll(chosen);
-            if (chosen.isEmpty()) return;
+            topActions.clear();
+            if(playlist!=null)topActions.add(playlist);
+            if(overflow!=null)topActions.add(overflow);
+            if(!move || topActions.isEmpty() || detailRoot!=null || detailAwaiting)return;
             int gap=dp(10);
-            if (chosen.size()==2) {
-                int measured=chosen.get(1).bounds.left-chosen.get(0).bounds.right;
-                if(measured>=dp(4) && measured<=dp(40)) gap=measured;
+            if(topActions.size()==2) {
+                int measured=topActions.get(1).bounds.left-topActions.get(0).bounds.right;
+                if(measured>=dp(4) && measured<=dp(40))gap=measured;
             }
-            int[] widths=new int[chosen.size()];
-            for(int i=0;i<widths.length;i++) widths[i]=chosen.get(i).bounds.width();
+            int[] widths=new int[topActions.size()];
+            for(int i=0;i<widths.length;i++)widths[i]=topActions.get(i).bounds.width();
             int[] positions=TopGeometry.bubbleLefts(nav.right,screen.right-dp(6),gap,widths);
-            for(int i=0;i<chosen.size();i++){
-                Target t=chosen.get(i);
-                int dx=positions[i]-t.bounds.left, dy=nav.centerY()-t.bounds.centerY();
-                if(Math.abs(dx)<=1 && Math.abs(dy)<=1) continue;
+            for(int i=0;i<widths.length;i++){
+                Target t=topActions.get(i);
+                int dx=positions[i]-t.bounds.left,dy=nav.centerY()-t.bounds.centerY();
+                if(Math.abs(dx)<=1 && Math.abs(dy)<=1)continue;
                 boolean changed;
-                if(t.provider==null) {
+                if(t.provider==null){
                     t.view.setTranslationX(t.view.getTranslationX()+dx);
                     t.view.setTranslationY(t.view.getTranslationY()+dy);
                     changed=true;
                 } else changed=ComposeNodes.relocateBubble(t.view,t.id,t.bounds,dx,dy);
-                if(changed) {
-                    // Relocation changes actual Compose layout; defer target
-                    // refresh until it has laid out, not a synthetic click proxy.
-                    decor.postInvalidateOnAnimation();
-                    if(active) scheduleRefresh();
+                if(changed){
+                    // An app-bar Compose host can sit below the navigation
+                    // bar in its original Android wrapper. Permit its real
+                    // translated button to draw beyond that wrapper.
+                    for(View v=t.view;v!=null && v!=decor && v!=tabHost;){
+                        if(v instanceof ViewGroup && (v==t.view || inside(v,appBar) || v.getHeight()<nav.height()*3)){
+                            ((ViewGroup)v).setClipChildren(false);
+                            ((ViewGroup)v).setClipToPadding(false);
+                        }
+                        ViewParent parent=v.getParent();
+                        v=parent instanceof View?(View)parent:null;
+                    }
+                    decor.postInvalidateOnAnimation();if(active)scheduleRefresh();
                 }
             }
+        }
+
+        private boolean hasSearchHeader() {
+            return visibleBounds(expandedHeader)!=null || visibleBounds(landingHeader)!=null && genreList!=null
+                    || visibleBounds(localSearchHeader)!=null;
         }
 
         private void focusEditTarget() {
@@ -841,7 +910,8 @@ public final class TvControls {
                 } catch (RuntimeException ignored) {}
             }
             if(labelIs(target,NEW_PLAYLIST))return false;
-            if("LIBRARY".equals(section) && topActions.size()==2 && target.sameControl(topActions.get(1)))return true;
+            if(!topActions.isEmpty() && target.sameControl(topActions.get(topActions.size()-1))
+                    && !labelIs(target,NEW_PLAYLIST))return true;
             CharSequence label = target.label;
             String more = activity.getString(MORE_OPTIONS);
             if (label != null && more.equalsIgnoreCase(label.toString().trim())) return true;
@@ -1696,6 +1766,8 @@ public final class TvControls {
                 return;
             }
             if (zone == Zone.SEARCH_HEADER && key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                Target previous=findRemembered(Zone.CONTENT,mainReturn.get(section));
+                if(previous!=null){select(Zone.CONTENT,previous);return;}
                 if(recentList!=null) {
                     Target clear=recentClear();
                     if(clear!=null){select(Zone.CONTENT,clear);return;}
@@ -1727,7 +1799,7 @@ public final class TvControls {
                 }
             } else if (zone == Zone.CONTENT) {
                 if (key==KeyEvent.KEYCODE_DPAD_UP && atMainTop()) {
-                    switchZone(genreList!=null || expandedHeader!=null ? Zone.SEARCH_HEADER : Zone.TOP);
+                    switchZone(hasSearchHeader() ? Zone.SEARCH_HEADER : Zone.TOP);
                 } else scroll(key);
             }
         }
@@ -1745,15 +1817,17 @@ public final class TvControls {
         }
 
         private boolean moveTopHorizontally(int key) {
-            List<Target> ordered=new ArrayList<>();
-            for(Target t:targets) if(t.zone==Zone.TOP && (inside(t.view,topNav) || isTopBubble(t))) ordered.add(t);
-            ordered.sort((a,b)->Integer.compare(a.bounds.centerX(),b.bounds.centerX()));
+            List<Target> ordered=navTabs(targets);
+            // Append real native actions in their semantic order, regardless
+            // of where they were originally drawn or where layout puts them.
+            for(Target action:topActions) for(Target t:targets)
+                if(t.zone==Zone.TOP && t.sameControl(action)){ordered.add(t);break;}
             for(int i=0;i<ordered.size();i++) if(ordered.get(i).sameControl(current)) {
                 int next=i+(key==KeyEvent.KEYCODE_DPAD_RIGHT?1:-1);
                 if(next>=0 && next<ordered.size()) {current=ordered.get(next);draw();}
                 return true;
             }
-            return false;
+            return true;
         }
 
         private Target recentClear() {
@@ -2254,6 +2328,14 @@ public final class TvControls {
                 }
                 return best;
             }
+            if(localSearchHeader!=null) {
+                Target best=null;
+                for(Target t:targets) if(t.zone==Zone.SEARCH_HEADER && inside(t.view,localSearchHeader)){
+                    if(t.view instanceof EditText)return t;
+                    if(best==null||t.bounds.width()>best.bounds.width())best=t;
+                }
+                if(best!=null)return best;
+            }
             return firstInZone(Zone.SEARCH_HEADER,null,null);
         }
 
@@ -2266,7 +2348,7 @@ public final class TvControls {
 
         private void returnFromTop() {
             boolean bubble=isTopBubble(current);
-            if ("SEARCH".equals(section) && !bubble && (genreList!=null || expandedHeader!=null)
+            if ("SEARCH".equals(section) && !bubble && hasSearchHeader()
                     && (labelIs(current,tabLabelId("SEARCH")) || (activeTabTarget()!=null && current.sameControl(activeTabTarget())))) {
                 switchZone(Zone.SEARCH_HEADER);return;
             }
@@ -2278,7 +2360,7 @@ public final class TvControls {
                 exact=findRemembered(Zone.CONTENT,mainReturn.get(section));
                 if(exact!=null){select(Zone.CONTENT,exact);return;}
             }
-            if("SEARCH".equals(section) && (genreList!=null || expandedHeader!=null))switchZone(Zone.SEARCH_HEADER);
+            if(hasSearchHeader())switchZone(Zone.SEARCH_HEADER);
             else switchZone(Zone.CONTENT);
         }
 
@@ -2319,6 +2401,7 @@ public final class TvControls {
             gridRoot = expandedHeader == null && detailRoot==null ? findGridRoot() : null;
             if(detailRoot!=null)libraryGrid=false;
             collect(decor, true);
+            syncTopActions(targets,true);
             classifyZones();
             rememberLibraryGap();
             if(libraryGrid && gridRoot!=null){
@@ -2397,7 +2480,7 @@ public final class TvControls {
                 }
             }
             final Integer playerBaseline = votes >= 2 ? row.bounds.centerY() : null;
-            Rect nav = visibleBounds(topNav), bottom = visibleBounds(player);
+            Rect nav = measuredTopNav!=null?measuredTopNav:visibleBounds(topNav), bottom = visibleBounds(player);
             artworkViewport.set(screen);
             if (nav != null) artworkViewport.top = Math.max(screen.top, nav.bottom);
             if (bottom != null && bottom.top > screen.centerY())
@@ -2413,15 +2496,15 @@ public final class TvControls {
             else if (playerBaseline != null) contentBounds.bottom = Math.min(screen.bottom,
                     playerBaseline - Math.round(screen.height() * .06f));
             Rect headerBounds = visibleBounds(expandedHeader);
+            if(headerBounds==null)headerBounds=visibleBounds(localSearchHeader);
             if (headerBounds != null) contentBounds.top = Math.max(contentBounds.top, headerBounds.bottom + dp(2));
             List<Target> rawDetail=new ArrayList<>();
             java.util.Iterator<Target> iterator = targets.iterator();
             while (iterator.hasNext()) {
                 Target item = iterator.next();
-                if (inside(item.view, expandedHeader) || (genreList != null && inside(item.view,landingHeader)))
+                if (inside(item.view, expandedHeader) || inside(item.view,localSearchHeader) || (genreList != null && inside(item.view,landingHeader)))
                     item.zone = Zone.SEARCH_HEADER;
-                else if (isTopBubble(item) || inside(item.view, topNav) || (inside(item.view, appBar)
-                        && item.bounds.centerY() < (nav != null ? nav.bottom + dp(12) : screen.top + screen.height() * .135f)))
+                else if (isTopBubble(item) || inside(item.view, topNav))
                     item.zone = Zone.TOP;
                 else if (bottom != null && inside(item.view, player)
                         && item.bounds.centerY() >= bottom.top) item.zone = Zone.PLAYER;
@@ -2768,11 +2851,22 @@ public final class TvControls {
     }
 
     static final class TopGeometry {
+        static Zone upDestination(Zone origin,boolean hasSearchHeader){
+            return origin==Zone.CONTENT && hasSearchHeader?Zone.SEARCH_HEADER:Zone.TOP;
+        }
         static int tabIndex(String name) {
             switch(name) {
                 case "HOME":return 1;case "NEW":return 2;case "RADIO":return 3;
                 case "LIBRARY":return 4;case "SEARCH":return 5;default:return -1;
             }
+        }
+        static Rect tabBounds(Rect host,List<Rect> tabs,int padding) {
+            if(tabs.isEmpty())return host.width()<host.height()*12?new Rect(host):null;
+            Rect box=new Rect(tabs.get(0));
+            for(Rect r:tabs)box.set(Math.min(box.left,r.left),Math.min(box.top,r.top),Math.max(box.right,r.right),Math.max(box.bottom,r.bottom));
+            box.set(Math.max(host.left,box.left-padding),Math.max(host.top,box.top-padding),
+                    Math.min(host.right,box.right+padding),Math.min(host.bottom,box.bottom+padding));
+            return box;
         }
         static int[] bubbleLefts(int navRight,int screenRight,int gap,int[] widths) {
             int total=0;for(int w:widths)total+=w;
@@ -3012,7 +3106,7 @@ public final class TvControls {
                 // full-screen content host or the layout of the toolbar.
                 for(int i=0;i<4;i++){
                     Object up=parent.invoke(layout);
-                    if(up==null)break;
+                    if(up==null || layoutClass.getField("a").getBoolean(up))break;
                     Rect r=coordinatesBounds(view,outerCoordinator.get(nodeCoordinator.get(up)));
                     int tolerance=Math.round(view.getResources().getDisplayMetrics().density*8);
                     if(r==null || r.width()>bounds.width()+tolerance || r.height()>bounds.height()+tolerance
