@@ -30,6 +30,27 @@ public class DetailNavigationTest {
         // Optional widgets absent: a shorter actual block list still works.
         expect(2,TvControls.DetailGeometry.adjacent(1,3,1));
         expect(-1,TvControls.DetailGeometry.adjacent(2,3,1));
-        System.out.println("Detail focus order boundaries, track gap and carousel first-slot alignment passed");
+        // Header is a single vertical block and the primary focus is Play,
+        // not Shuffle even though it is the first horizontal button.
+        java.util.List<TvControls.DetailRole> controls=java.util.Arrays.asList(
+                TvControls.DetailRole.SHUFFLE,TvControls.DetailRole.PLAY,TvControls.DetailRole.DOWNLOAD);
+        expect(1,TvControls.DetailGeometry.primaryHeader(controls));
+        expect(0,TvControls.DetailGeometry.adjacentHeader(1,3,-1));
+        expect(2,TvControls.DetailGeometry.adjacentHeader(1,3,1));
+        expect(-1,TvControls.DetailGeometry.adjacentHeader(2,3,1));
+        expect(0,TvControls.DetailGeometry.primaryHeader(java.util.Collections.singletonList(TvControls.DetailRole.PLAY)));
+        for(String heading:new String[]{"More by Sabrina Carpenter","You Might Also Like","Featured On",
+                "Mehr von Sabrina","Enthalten in"}) if(!TvControls.DetailGeometry.isShelfHeading(heading))
+            throw new AssertionError("heading not excluded: "+heading);
+        if(TvControls.DetailGeometry.isShelfHeading("Show Complete Album")
+                ||!TvControls.DetailGeometry.isCompleteAlbum("Vollständiges Album anzeigen"))
+            throw new AssertionError("real album link must remain selectable");
+        // Seek whole item; do not oscillate when layout snaps or clamps.
+        expect(104,TvControls.DetailGeometry.seekDistance(80,870,48,1));
+        expect(217,TvControls.DetailGeometry.seekDistance(80,870,48,2));
+        expect(290,TvControls.DetailGeometry.seekDistance(400,870,48,1));
+        if(TvControls.DetailGeometry.sameDirection(1,-1)||!TvControls.DetailGeometry.sameDirection(0,-1))
+            throw new AssertionError("scroll correction reversed");
+        System.out.println("Detail/section shelf order, Play entry, captions, track gap and horizontal snapping checks passed");
     }
 }
