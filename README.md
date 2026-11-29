@@ -6,7 +6,16 @@ Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.an
 
 - Jeden neuen TV-Build als **separate APK-Datei** im Google-Drive-Ordner **Apple Music** speichern, mit dem Namen **Apple Music TV.N.apk** (z. B. `Apple Music TV.4.apk`). Vorhandene APK-Dateien niemals ersetzen oder löschen; alle veröffentlichten Builds bleiben erhalten. Keine Datums- oder Gerätebezeichnung im Dateinamen. Die bis TV.3 verwendete Datei `Apple Music.apk` bleibt unverändert erhalten.
 - Die installierte App trägt weiterhin das Label **Apple Music**. Die Versionsnummer steht im Manifest. `python tools/SetTvVersion.py unsigned-base.apk unsigned-versioned.apk 1` setzt für TV-Build 1 den Namen `7.0.0-TV.1` und versionCode `1615` (ursprünglicher Build 1614 + TV-Buildnummer). Bei jeder neuen Veröffentlichung die TV-Buildnummer um eins erhöhen, ausgehend vom unveränderten Basismanifest; danach ausrichten, mit dem hinterlegten Keystore signieren und prüfen.
-- Aktuelle veröffentlichte Revision: **TV.3** (`7.0.0-TV.3`, versionCode 1617). SHA-256 der APK: `6b458763f0297135b61541b214555a8d54951d400facf2c27d21384c3af27d0c`. Der neue Signaturschlüssel hat Zertifikat `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7` und bleibt für künftige Builds gleich. Der Wechsel von den bisherigen abweichend signierten APKs benötigt eine einmalige Neuinstallation. Gerätetest ausstehend.
+- Aktuelle veröffentlichte Revision: **TV.4** (`7.0.0-TV.4`, versionCode 1618). SHA-256 der APK: `797b8309f0f89ffe08dae493303b81c41681d3452596eed471bf101d70715d3a`. Das unveränderte Signaturzertifikat lautet `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7`. Direktes Update über TV.1–TV.3 möglich; Gerätetest ausstehend.
+
+## TV.4 – Fokus-Rückkehr, obere Leiste und Suchübergänge (29.11.2026)
+
+- Mediathek: Fokus zuerst auf die letzte Kategorie oberhalb der ersten Coverreihe; ein einziger nativer Scroll-to-Top-Aufruf statt schrittweiser Rasterkorrekturen.
+- Genres: kurzes ↑/↓ zwischen Suchsymbol und Suchfeld, langes ↑ aus dem Raster zum Feld, Begrenzung am Listenende. Erste Reihe und Header vor dem Zeichnen positionieren. Beim Übergang zur erweiterten Suche die Tastatur erst nach der endgültigen Headerposition öffnen.
+- Suchverlauf: vom ersten Eintrag zu Löschen und dann zum Suchfeld; vorhandene Zeilen-Snap-Logik bleibt bestehen.
+- Obere Leiste: beim Bereichswechsel die tatsächlich aktive Sektion markieren; je Sektion den zuvor gewählten Inhalt speichern und wiederherstellen. Die vorhandenen Menüblasen werden mit gleichen Abständen auf die Mitte der Navigationsleiste versetzt und horizontal hinter Suche erreichbar gemacht. Bei Compose wird der ursprüngliche Layout-Knoten mit einem Offset-Modifier verschoben; Geräteprüfung erforderlich.
+- Alle vier JVM-Tests, DEX-Build, Signatur, ZIP-Integrität und Ausrichtung erfolgreich. Gegenüber TV.3 nur Manifest und classes9.dex geändert. Die reale Navigation, der Tastaturübergang und insbesondere die Compose-Menüposition sind auf dem TV noch zu prüfen.
+- [Apple Music TV.4.apk](https://drive.google.com/file/d/1u2c2i4cFw1Sjs09DhM4mzSKULj1hpFso/view?usp=drivesdk) als separate Datei hochgeladen; TV.3 bleibt unverändert.
 
 ## TV.3 – Genre-Viewport und Suchverlauf (29.11.2026)
 
