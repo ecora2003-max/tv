@@ -2,6 +2,12 @@
 
 Dieses Projekt passt Apple Music 7.0.0 (Android, Build 1614, Paket `com.apple.android.music`) für den Philips 55OLED708/12 mit Google TV an. Ziel sind Dolby Atmos, Querformat und Bedienung ausschließlich mit der Fernbedienung. Die APK wird lokal aus dem Originalpaket gebaut. Das öffentliche Repository enthält die eigenen Änderungen und die Übergabe, keine Apple-APK, Kontodaten oder Signaturschlüssel.
 
+## Veröffentlichungsablauf: interne TV-Builds
+
+- APK stets als **Apple Music.apk** im Google-Drive-Ordner **Apple Music** speichern. Vorhandene Datei in-place als neue Version aktualisieren; keine zusätzlichen Dateinamen mit Datum, Buildnummer oder Gerätebezeichnung erzeugen.
+- Die installierte App trägt weiterhin das Label **Apple Music**. Die Versionsnummer steht im Manifest. `python tools/SetTvVersion.py unsigned-base.apk unsigned-versioned.apk 1` setzt für TV-Build 1 den Namen `7.0.0-TV.1` und versionCode `1615` (ursprünglicher Build 1614 + TV-Buildnummer). Bei jeder neuen Veröffentlichung die TV-Buildnummer um eins erhöhen, ausgehend vom unveränderten Basismanifest; danach ausrichten, mit dem hinterlegten Keystore signieren und prüfen.
+- Aktuelle veröffentlichte Revision: **TV.1**. SHA-256 der APK: `8154f7cf358d7bafd1305b945edd117029b29f52faa6f1ef5bbb23ae2d1b85e1`. Der neue Signaturschlüssel hat Zertifikat `75e7f7ec88f61c0b35114ec6c63f1c45d20fb7ca733c4a6abb481ad7d72d6ff7` und bleibt für künftige Builds gleich. Der Wechsel von den bisherigen abweichend signierten APKs benötigt eine einmalige Neuinstallation. Gerätetest ausstehend.
+
 ## Nachtrag: kachelspezifische TV-Navigation und Signatursicherung (29.11.2026)
 
 - Genres und die Mediathek verwenden eine separate vertikale Kachelnavigation. Kurze ↑/↓ wechseln zur nächsten Reihe in derselben bzw. nächstgelegenen Spalte. Der Scrollabstand wird in Pixeln bis zur **Oberkante auf der horizontalen Bildschirmmitte** berechnet. Bei noch nicht sichtbaren Lazy-Grid-Reihen werden kleine Scrollschritte verwendet; nach dem Layout wird die Position nachgemessen und korrigiert. An physikalischen Scrollgrenzen wird die Bewegung begrenzt. Lange ↑/↓ verlassen weiterhin den Inhaltsbereich.
